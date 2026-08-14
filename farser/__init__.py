@@ -211,7 +211,7 @@ def scan(
         Matching lines, or ``(line_number, line)`` tuples when
         ``line_numbers=True``.
     """
-    return _farser.scan(  # type: ignore[no-any-return]
+    return _farser.scan(
         _check_path(path),
         _check_pattern(pattern),
         regex=bool(regex),

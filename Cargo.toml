@@ -2,7 +2,7 @@
 name = "farser"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.74"
+rust-version = "1.83"
 description = "Parse further, faster. Zero-copy, multi-threaded log and data scanning engine."
 authors = ["farser contributors"]
 license = "MIT OR Apache-2.0"

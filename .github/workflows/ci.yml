@@ -53,11 +53,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      # `pip install -e .` rather than `maturin develop`: the latter insists on
+      # an activated virtualenv, which a CI runner does not have.
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          pip install maturin pytest mypy
-          maturin develop --release
+          pip install pytest mypy
+          pip install -e .
 
       - name: Tests
         run: pytest -q
