@@ -127,31 +127,47 @@ way `grep` does.
 ## Benchmarks
 
 <!-- BENCHMARK:START -->
-Scanning a 2.0 GiB nginx access log for `HTTP/1\.1" 5\d{2}`, 18,791,862 lines,
-best of 3 runs:
+Scanning a 0.5 GiB nginx access log for `HTTP/1\.1" 5\d{2}`, 4,697,822 lines,
+best of 5 runs:
 
 | Tool | Time | Throughput | Speedup |
 |---|---|---|---|
-| Python `re` | 4.43 s | 0.45 GiB/s | 2.5× |
-| grep | 10.92 s | 0.18 GiB/s | 1.0× |
-| ripgrep | 1.08 s | 1.86 GiB/s | 10.1× |
-| farser | 2.88 s | 0.70 GiB/s | 3.8× |
+| Python `re` | 0.72 s | 0.69 GiB/s | 3.6× |
+| grep | 2.59 s | 0.19 GiB/s | 1.0× |
+| ripgrep | 0.09 s | 5.34 GiB/s | 27.7× |
+| farser | 0.04 s | 11.90 GiB/s | 61.7× |
 
-<sub>macOS-26.3-arm64, 8 threads, Python 3.14.5, farser 0.1.0. Page cache
-warm. All four agree on 376,970 matches.</sub>
+<sub>macOS 26.3, Apple silicon (4 performance + 4 efficiency cores), 8 GiB RAM,
+Python 3.14.5, farser 0.1.0. Page cache warm. All four agree on 94,422
+matches.</sub>
 
-ripgrep is in the table as the honest ceiling for this class of work, and
-farser does not reach it: it is currently **2.7× slower**. The gap is not the
-regex engine — a plain literal search runs at 0.67 GiB/s, barely faster than
-the regex — so what dominates is splitting 18.8 million lines and testing each
-one, rather than searching the chunk and only then resolving line boundaries
-the way ripgrep does. Closing that gap is tracked in `TODO.md`.
+**Read that comparison carefully.** ripgrep does not use multiple threads for a
+single file — it parallelises across files — so the table is farser on 8 cores
+against ripgrep on one. Per core ripgrep is still roughly twice as fast:
+
+| farser threads | Throughput |
+|---|---|
+| 1 | 2.74 GiB/s |
+| 2 | 5.68 GiB/s |
+| 4 | 9.00 GiB/s |
+| 8 | 8.77 GiB/s |
+
+Scaling is close to linear up to 4, then flattens because the remaining four
+cores on this machine are efficiency cores. The honest summary: farser's
+advantage over ripgrep here is that it uses the whole machine on one file, not
+that its inner loop is faster.
+
+The fixture is 0.5 GiB rather than something larger on purpose. This machine
+has 8 GiB of RAM, and a file that does not fit in the page cache turns the
+benchmark into a measurement of the SSD — a 2 GiB fixture varied by 35 %
+between runs and ranked a *faster* build as slower. Size the fixture to your
+RAM, not to how impressive the number sounds.
 
 Reproduce on your own hardware:
 
 ```bash
-python bench/generate_logs.py --size 2GB
-python bench/benchmark.py --markdown
+python bench/generate_logs.py --size 512MB --out bench/data/small.log
+python bench/benchmark.py bench/data/small.log --runs 5 --markdown
 ```
 <!-- BENCHMARK:END -->
 

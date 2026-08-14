@@ -113,35 +113,57 @@ toolchain to avoid the noise.
 
 ---
 
-## 2. Close the throughput gap to ripgrep
+## 2. Performance: one defect fixed, two still open
 
-**Priority: high.** The benchmark has been run and the numbers are in
-`README.md`. They are worse than the project's own stated claim — "landing near
-ripgrep is the real claim" — and the cause is now known.
+### Fixed: the scan did not scale across cores
 
-On a 2 GiB nginx log, 8 threads:
+Sharing one `Regex` across rayon workers serialised the whole scan on the
+regex crate's internal cache pool. Adding cores bought *nothing*. Each worker
+now clones the filter (`LineFilter::per_worker`), and scaling is real:
 
-| | Throughput |
-|---|---|
-| ripgrep | 1.86 GiB/s |
-| farser, regex `HTTP/1\.1" 5\d{2}` | 0.70 GiB/s |
-| farser, plain literal `HTTP/1.1"` | 0.67 GiB/s |
+| farser threads | before | after |
+|---|---|---|
+| 1 | 2.7 GiB/s | 2.7 GiB/s |
+| 4 | ~1.6 GiB/s | 9.0 GiB/s |
+| 8 | ~1.9 GiB/s | 8.8 GiB/s |
 
-The literal case is the diagnosis: dropping the regex entirely buys almost
-nothing, so the regex engine is not the bottleneck. What costs is the shape of
-the scan — `lines()` splits every one of the 18.8 M lines and `accepts()` is
-called on each. ripgrep instead searches the whole chunk for candidate matches
-and only resolves line boundaries around the hits it finds, so non-matching
-regions are skipped by SIMD rather than walked line by line.
+End to end on a 0.5 GiB log: `count` 4.99 → 11.88 GiB/s, `scan` 2.86 → 6.08
+GiB/s.
 
-The fix is to invert that inner loop in `agg::count` and `scan::scan`: search
-the chunk buffer, then expand each hit outwards to its surrounding newlines.
-`memchr::memrchr`/`memchr` give both boundaries directly. `invert=True` still
-needs the line-by-line path, since it has to enumerate every line by
-definition.
+### A warning about measuring this
 
-Expect this to matter most for selective patterns — the benchmark's 5xx filter
-matches 2 % of lines, so 98 % of the work is currently pure overhead.
+The first diagnosis of this was **wrong**, and the way it went wrong is worth
+not repeating:
+
+- A 2 GiB fixture on a machine with 8 GiB of RAM measures the SSD. Every
+  strategy looked identical at ~0.5 GiB/s, which made the real 3× difference
+  invisible. Size fixtures to fit in RAM.
+- A probe that calls a pure function in a loop and takes the minimum will have
+  that function hoisted out by LLVM. One measurement came out at 95 GiB/s,
+  which is faster than the machine's memory bus — that impossibility is the
+  only reason it was caught. Use `std::hint::black_box`.
+
+### Still open: `count_by` allocates per match
+
+`count_by` barely moved (0.62 → 0.90 GiB/s) because it builds an owned `String`
+per matching line and inserts it into a `HashMap`. Interning the capture bytes,
+or keying the map on `&[u8]` and only converting at the end, is the fix.
+
+### Still open: `PredicateSet` shares a regex the same way
+
+`Op::Regex` in `predicate.rs` is shared across the parallel loops in
+`jsonl.rs` and `csvfilter.rs`, which is exactly the defect fixed above. It only
+bites when a `__regex` filter is used, which is why it was not caught by the
+line-scanning benchmark.
+
+### Considered and not done: whole-buffer search
+
+Searching the chunk and expanding hits to line boundaries measured ~2.5×
+faster again than the per-line loop. It was not adopted because it changes
+semantics: `^`/`$` mean something different against a whole buffer than against
+one line, and the CRLF stripping in `lines()` has no equivalent. Worth doing,
+but it needs an anchor-aware plan and a parity test against the current
+behaviour, not a quick edit.
 
 ## 3. Exercise CI — done, keep it green
 
