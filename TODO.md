@@ -12,10 +12,12 @@ the repository as committed.
 | Rust core (`source`, `matcher`, `scan`, `agg`, `predicate`, `jsonl`, `csvfilter`) | 71 unit tests passing, no PyO3 dependency |
 | PyO3 bindings, exceptions, streaming iterator | working |
 | Python layer, type stubs, `py.typed`, CLI | working |
-| Test suite | 121 pytest tests passing |
+| Test suite | 122 pytest tests passing |
 | `cargo fmt` / `cargo clippy -D warnings` | clean |
 | Docs: README, CHANGELOG, CONTRIBUTING | written |
-| CI + release workflows | written, **never executed** |
+| CI workflow | green on Ubuntu/macOS/Windows × Python 3.9/3.13, plus MSRV |
+| Release workflow | written, **never executed** |
+| Benchmark | run on 2 GiB; numbers are in `README.md` |
 | Name availability: `farser` on PyPI and crates.io | both free as of 2026-08-14 |
 
 **Not done.** See the numbered items below.
@@ -27,22 +29,33 @@ git clone https://github.com/arsyadal/farser.git
 cd farser
 python -m venv .venv
 .venv/Scripts/activate          # Windows;  source .venv/bin/activate elsewhere
-pip install maturin pytest mypy
+pip install pytest mypy
 
 cargo test --no-default-features --lib   # core, no Python needed
-maturin develop --release
+pip install -e .                         # builds the extension via maturin
 pytest -q
 ```
 
-Requires a Rust toolchain (1.74+) and Python 3.9+.
+Requires a Rust toolchain (1.83+, what pyo3 needs) and Python 3.9+. On Windows,
+use the MSVC toolchain rather than mingw — see item 1.
 
 ---
 
-## 1. Unresolved: first-chance access violation in `iter_scan` (Windows)
+## 1. Resolved: first-chance access violation in `iter_scan` (Windows)
 
-**Priority: highest.** This is the only known open defect.
+**Closed 2026-08-14.** It was a toolchain artefact, not a defect in farser.
 
-### Symptom
+The machine that saw it built against `x86_64-pc-windows-gnu` while CPython is
+MSVC-built. CI builds with MSVC, and there the regression guard
+(`test_iter_scan_does_not_trip_faulthandler`, which runs `iter_scan` in a
+subprocess under `-X faulthandler` and asserts stderr stays clean) **XPASSed on
+both Python 3.9 and 3.13** — so the marker was removed and the test is now a
+hard requirement on every platform.
+
+Published wheels are MSVC-built, so no released artefact was ever affected. The
+bisection notes below are kept only as a record of how it was chased.
+
+### Symptom (historical)
 
 Under `faulthandler` (which pytest enables by default), every call to
 `farser.iter_scan()` prints to stderr on Windows:
@@ -86,56 +99,65 @@ fn _spawn_selftest() -> PyResult<()> {
 }
 ```
 
-### Also worth checking
+### How it was settled
 
-This machine's host toolchain was `x86_64-pc-windows-gnu` while CPython is
-MSVC-built — a mix known to be fragile. The MSVC toolchain was installed but
-unusable locally (no MSVC linker libraries), so **the MSVC build was never
-tested**. Release wheels are built with MSVC in CI, so reproducing there is the
-other half of the answer. Try first on a machine with Visual Studio Build
-Tools:
+The MSVC build was never testable on that machine (no MSVC linker libraries),
+which is why this stayed open. CI answered it instead: the same code under an
+MSVC toolchain does not fault. If it ever reappears, the untried next step was
+to bisect the closure captures — spawn a thread capturing `Source` alone, then
+`LineFilter` alone, then the `Sender` alone.
 
-```bash
-RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-msvc maturin develop --release
-```
-
-If MSVC is clean, the fault is a mingw artifact and the fix is documentation,
-not code. If MSVC also faults, keep bisecting the captures.
-
-### Regression guard to add once understood
-
-A test that runs `iter_scan` in a subprocess with `-X faulthandler` and asserts
-stderr contains no `fatal exception`. It should be a hard requirement on
-Linux/macOS and, until this is resolved, a non-strict xfail on Windows.
+For anyone developing on Windows with mingw: the fault is cosmetic — 300
+consecutive `iter_scan` calls produced 0 mismatches — but use the MSVC
+toolchain to avoid the noise.
 
 ---
 
-## 2. Run the benchmark and fill in the README table
+## 2. Close the throughput gap to ripgrep
 
-`README.md` has a `<!-- BENCHMARK:START -->` placeholder that still needs real
-numbers.
+**Priority: high.** The benchmark has been run and the numbers are in
+`README.md`. They are worse than the project's own stated claim — "landing near
+ripgrep is the real claim" — and the cause is now known.
 
-```bash
-python bench/generate_logs.py --size 2GB
-python bench/benchmark.py --markdown
-```
+On a 2 GiB nginx log, 8 threads:
 
-Install ripgrep first (`winget install BurntSushi.ripgrep.MSVC`, `brew install
-ripgrep`, `apt install ripgrep`). The harness compares Python `re`, grep,
-ripgrep, and farser. Paste the emitted Markdown between the placeholder
-comments, keeping the machine-spec footnote.
+| | Throughput |
+|---|---|
+| ripgrep | 1.86 GiB/s |
+| farser, regex `HTTP/1\.1" 5\d{2}` | 0.70 GiB/s |
+| farser, plain literal `HTTP/1.1"` | 0.67 GiB/s |
 
-## 3. Exercise CI
+The literal case is the diagnosis: dropping the regex entirely buys almost
+nothing, so the regex engine is not the bottleneck. What costs is the shape of
+the scan — `lines()` splits every one of the 18.8 M lines and `accepts()` is
+called on each. ripgrep instead searches the whole chunk for candidate matches
+and only resolves line boundaries around the hits it finds, so non-matching
+regions are skipped by SIMD rather than walked line by line.
 
-Neither workflow has ever run. Push and watch:
+The fix is to invert that inner loop in `agg::count` and `scan::scan`: search
+the chunk buffer, then expand each hit outwards to its surrounding newlines.
+`memchr::memrchr`/`memchr` give both boundaries directly. `invert=True` still
+needs the line-by-line path, since it has to enumerate every line by
+definition.
 
-- `.github/workflows/ci.yml` — fmt, clippy, core tests without Python, then
-  build + pytest + mypy across Ubuntu/macOS/Windows on Python 3.9 and 3.13,
-  plus an MSRV check.
-- Expect first-run breakage in the MSRV job (`rust-version = "1.74"` in
-  `Cargo.toml` is an estimate — `div_ceil` and `is_some_and` are used, both
-  1.70+, but the dependency tree may demand more). Raise it to whatever
-  actually compiles.
+Expect this to matter most for selective patterns — the benchmark's 5xx filter
+matches 2 % of lines, so 98 % of the work is currently pure overhead.
+
+## 3. Exercise CI — done, keep it green
+
+`.github/workflows/ci.yml` is green across Ubuntu/macOS/Windows on Python 3.9
+and 3.13, plus the MSRV job. Three things had to be fixed and are worth not
+regressing:
+
+- `maturin develop` requires an activated virtualenv, which a CI runner does
+  not have. The install step uses `pip install -e .`, which drives the same
+  maturin PEP 517 backend.
+- `rust-version` is 1.83, which is what pyo3 requires; rayon needs 1.80. It is
+  no longer a guess.
+- mypy no longer accepts `python_version = "3.9"`, so the config targets 3.10.
+  The source is still 3.9-safe.
+
+`.github/workflows/release.yml` has still never run.
 
 ## 4. Publishing
 

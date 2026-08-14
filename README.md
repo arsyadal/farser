@@ -127,10 +127,32 @@ way `grep` does.
 ## Benchmarks
 
 <!-- BENCHMARK:START -->
-Run `python bench/generate_logs.py --size 2GB` then `python bench/benchmark.py`
-to reproduce these on your own hardware. Numbers will be filled in here from a
-real run; ripgrep is included as the honest ceiling for this class of work, not
-just pure Python, which is an easy target.
+Scanning a 2.0 GiB nginx access log for `HTTP/1\.1" 5\d{2}`, 18,791,862 lines,
+best of 3 runs:
+
+| Tool | Time | Throughput | Speedup |
+|---|---|---|---|
+| Python `re` | 4.43 s | 0.45 GiB/s | 2.5× |
+| grep | 10.92 s | 0.18 GiB/s | 1.0× |
+| ripgrep | 1.08 s | 1.86 GiB/s | 10.1× |
+| farser | 2.88 s | 0.70 GiB/s | 3.8× |
+
+<sub>macOS-26.3-arm64, 8 threads, Python 3.14.5, farser 0.1.0. Page cache
+warm. All four agree on 376,970 matches.</sub>
+
+ripgrep is in the table as the honest ceiling for this class of work, and
+farser does not reach it: it is currently **2.7× slower**. The gap is not the
+regex engine — a plain literal search runs at 0.67 GiB/s, barely faster than
+the regex — so what dominates is splitting 18.8 million lines and testing each
+one, rather than searching the chunk and only then resolving line boundaries
+the way ripgrep does. Closing that gap is tracked in `TODO.md`.
+
+Reproduce on your own hardware:
+
+```bash
+python bench/generate_logs.py --size 2GB
+python bench/benchmark.py --markdown
+```
 <!-- BENCHMARK:END -->
 
 ## API

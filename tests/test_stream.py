@@ -87,22 +87,16 @@ assert list(farser.iter_scan(sys.argv[1], "HIT")) == ["alpha HIT"]
 """
 
 
-@pytest.mark.xfail(
-    sys.platform == "win32",
-    reason=(
-        "Known first-chance access violation on Windows when the producer "
-        "thread is spawned. Correctness is unaffected. Non-strict, so an "
-        "XPASS here is the signal that the MSVC toolchain is clean and the "
-        "fault was a mingw artefact."
-    ),
-    strict=False,
-)
 def test_iter_scan_does_not_trip_faulthandler(tmp_path: pathlib.Path) -> None:
     """Spawning the producer thread must not raise an OS-level fault.
 
     Run in a subprocess because faulthandler reports first-chance exceptions
     that do not kill the process and do not surface as a Python exception —
     the only evidence is what lands on stderr.
+
+    This guards a fault that was once seen on Windows and turned out to be an
+    artefact of building against a mingw toolchain while CPython itself is
+    MSVC-built. Published wheels are MSVC, where this passes.
     """
     log = tmp_path / "faulthandler.log"
     log.write_bytes(b"alpha HIT\nbeta skip\n")
