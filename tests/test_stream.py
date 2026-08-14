@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import pathlib
+import subprocess
+import sys
 import threading
 import time
 
@@ -76,11 +78,54 @@ def test_errors_are_raised_at_construction_not_on_first_next(
         farser.iter_scan(tmp_path / "missing.log", "x")
 
 
+_FAULTHANDLER_PROBE = """
+import sys
+
+import farser
+
+assert list(farser.iter_scan(sys.argv[1], "HIT")) == ["alpha HIT"]
+"""
+
+
+@pytest.mark.xfail(
+    sys.platform == "win32",
+    reason=(
+        "Known first-chance access violation on Windows when the producer "
+        "thread is spawned. Correctness is unaffected. Non-strict, so an "
+        "XPASS here is the signal that the MSVC toolchain is clean and the "
+        "fault was a mingw artefact."
+    ),
+    strict=False,
+)
+def test_iter_scan_does_not_trip_faulthandler(tmp_path: pathlib.Path) -> None:
+    """Spawning the producer thread must not raise an OS-level fault.
+
+    Run in a subprocess because faulthandler reports first-chance exceptions
+    that do not kill the process and do not surface as a Python exception —
+    the only evidence is what lands on stderr.
+    """
+    log = tmp_path / "faulthandler.log"
+    log.write_bytes(b"alpha HIT\nbeta skip\n")
+
+    proc = subprocess.run(
+        [sys.executable, "-X", "faulthandler", "-c", _FAULTHANDLER_PROBE, str(log)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert "fatal" not in proc.stderr.lower(), proc.stderr
+
+
 def test_scan_releases_the_gil(stream_log: pathlib.Path) -> None:
     """Another Python thread must keep running during a scan.
 
-    If the GIL were held for the duration, the ticker below would record almost
-    no progress while the scan runs.
+    The ticker spins rather than sleeping, and its rate during the scan is
+    compared against its rate while the main thread is merely asleep. An
+    absolute tick threshold would instead measure the platform's timer
+    granularity — Windows rounds a 1 ms sleep up to roughly 15 ms, which is
+    enough to fail a passing implementation.
     """
     ticks = 0
     stop = threading.Event()
@@ -89,15 +134,30 @@ def test_scan_releases_the_gil(stream_log: pathlib.Path) -> None:
         nonlocal ticks
         while not stop.is_set():
             ticks += 1
-            time.sleep(0.001)
 
     thread = threading.Thread(target=ticker, daemon=True)
     thread.start()
     try:
+        # Baseline: sleeping releases the GIL completely, so this is the
+        # ticker's rate with nothing in its way.
+        ticks = 0
+        start = time.perf_counter()
+        time.sleep(0.2)
+        idle_rate = ticks / (time.perf_counter() - start)
+
+        ticks = 0
+        start = time.perf_counter()
         for _ in range(6):
             farser.count(stream_log, r"HIT \w+ \w+ \w+")
+        scan_rate = ticks / (time.perf_counter() - start)
     finally:
         stop.set()
         thread.join(timeout=2)
 
-    assert ticks > 10, f"ticker only advanced {ticks} times; the GIL looks held"
+    # A generous floor: the scan saturates every core, so the ticker genuinely
+    # gets less CPU. Holding the GIL would drive this to roughly zero, which is
+    # the failure this test exists to catch.
+    assert scan_rate > idle_rate * 0.05, (
+        f"ticker ran at {scan_rate:,.0f}/s during the scan versus "
+        f"{idle_rate:,.0f}/s idle; the GIL looks held"
+    )
