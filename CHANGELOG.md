@@ -1,0 +1,55 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
+adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Planned
+
+- **Zero-copy Apache Arrow export.** Returning results as an Arrow table would
+  let Polars and pandas consume them without a per-row Python object. It is
+  deliberately not in 0.1: it pulls in `arrow-rs` and the PyCapsule interface,
+  and the payoff is only measurable once the core API has settled.
+- **Multi-file and glob scanning**, with per-file attribution in the results.
+- **`before`/`after` context lines**, the equivalent of `grep -A/-B`.
+
+## [0.1.0] — 2026-08-14
+
+First release.
+
+### Added
+
+- `scan()`, `count()`, `count_by()` — regex or literal line matching over
+  memory-mapped files, parallel across all CPU cores, with the GIL released for
+  the duration.
+- `iter_scan()` — lazy, memory-bounded streaming that still returns results in
+  file order.
+- `scan_json()` — JSON Lines filtering with a compiled predicate DSL
+  (`__gt`, `__in`, `__contains`, `__regex`, `__exists`, dotted paths for nested
+  fields).
+- `scan_csv()` and `csv_headers()` — CSV filtering with the same DSL, including
+  correct handling of quoted fields containing newlines and delimiters.
+- `info()`, `set_threads()`, `threads()` — introspection and thread control.
+- `farser` command line tool with `scan`, `count`, `top`, `json`, `csv`, and
+  `info` subcommands, and no dependencies beyond the standard library.
+- Type stubs and a `py.typed` marker.
+- Exception hierarchy rooted at `FarserError`; missing files and permission
+  errors surface as the standard `FileNotFoundError` and `PermissionError`.
+
+### Notes on design
+
+- Matching happens on **raw bytes**. Lines containing invalid UTF-8 are matched
+  like any other rather than being silently dropped, which is what a
+  decode-per-line implementation does to real log files.
+- Parallelism is **coarse**: newline-aligned chunks scanned sequentially inside
+  and concurrently outside. A parallel iterator over individual lines makes
+  every line a work-stealing task and spends more on scheduling than on
+  matching.
+- CSV is decoded **sequentially** because a quoted field may contain a newline;
+  splitting on byte offsets would produce wrong records, not merely slow ones.
+  Predicate evaluation is still parallel.
+
+[Unreleased]: https://github.com/arsyadal/farser/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/arsyadal/farser/releases/tag/v0.1.0

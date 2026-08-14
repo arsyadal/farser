@@ -1,0 +1,27 @@
+# Rust
+/target/
+Cargo.lock.orig
+
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.pyd
+*.dylib
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+wheels/
+.pytest_cache/
+.mypy_cache/
+
+# Benchmark fixtures (generated, can be gigabytes)
+/bench/data/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

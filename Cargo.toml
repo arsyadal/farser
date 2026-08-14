@@ -1,0 +1,58 @@
+[package]
+name = "farser"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Parse further, faster. Zero-copy, multi-threaded log and data scanning engine."
+authors = ["farser contributors"]
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/arsyadal/farser"
+homepage = "https://github.com/arsyadal/farser"
+documentation = "https://docs.rs/farser"
+keywords = ["log", "parser", "grep", "mmap", "parallel"]
+categories = ["text-processing", "parser-implementations", "command-line-utilities"]
+exclude = ["/bench/data", "/.github", "/chat.md", "/tests"]
+
+[lib]
+name = "farser"
+# cdylib -> Python extension module. rlib -> plain Rust crate, so the core engine
+# can be unit-tested with `cargo test` and consumed from other Rust code.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Memory-mapped, zero-copy file access.
+memmap2 = "0.9"
+# Work-stealing data parallelism across CPU cores.
+rayon = "1.12"
+# SIMD substring / byte search. Used for line splitting and literal matching.
+memchr = "2.8"
+# Byte-oriented regex (no UTF-8 validation required on the haystack).
+regex = "1.13"
+# Structured log formats.
+serde_json = "1.0"
+csv = "1.4"
+# Bounded queue backing the streaming iterator.
+crossbeam-channel = "0.5"
+
+[dependencies.pyo3]
+version = "0.29"
+features = ["extension-module", "abi3-py39"]
+optional = true
+
+[features]
+# `python` is default so `maturin develop` and `cargo build` agree. Disable it
+# (`--no-default-features`) to build the pure-Rust core, e.g. for docs.rs.
+default = ["python"]
+python = ["dep:pyo3"]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+# NOTE: deliberately NOT `panic = "abort"`. PyO3 catches Rust panics at the FFI
+# boundary and re-raises them as Python exceptions, which requires unwinding.
+# Aborting would take the whole interpreter down instead.
+
+[package.metadata.docs.rs]
+no-default-features = true

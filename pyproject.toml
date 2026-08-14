@@ -1,0 +1,62 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "farser"
+requires-python = ">=3.9"
+description = "Parse further, faster. Zero-copy, multi-threaded log and data parser engine powered by Rust."
+readme = "README.md"
+license = { text = "MIT OR Apache-2.0" }
+authors = [{ name = "farser contributors" }]
+keywords = ["log", "parser", "grep", "mmap", "rust", "parallel", "csv", "jsonl"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: System :: Logging",
+    "Topic :: Text Processing :: Filters",
+    "Typing :: Typed",
+]
+# Zero runtime dependencies: the whole engine ships inside the compiled wheel.
+dependencies = []
+dynamic = ["version"]
+
+[project.urls]
+Homepage = "https://github.com/arsyadal/farser"
+Repository = "https://github.com/arsyadal/farser"
+Changelog = "https://github.com/arsyadal/farser/blob/main/CHANGELOG.md"
+Issues = "https://github.com/arsyadal/farser/issues"
+
+[project.scripts]
+farser = "farser.__main__:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0", "maturin>=1.7", "mypy>=1.8"]
+
+[tool.maturin]
+# Mixed layout: pure-Python package in ./farser, Rust extension compiled into it.
+python-source = "."
+module-name = "farser._farser"
+features = ["pyo3/extension-module"]
+strip = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = ["slow: benchmarks and large-file tests (deselect with -m 'not slow')"]
+
+[tool.mypy]
+python_version = "3.9"
+strict = true
+files = ["farser"]
