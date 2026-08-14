@@ -19,6 +19,7 @@ pub fn count(source: &Source, filter: &LineFilter, chunks: usize) -> usize {
     ranges
         .par_iter()
         .map(|r| {
+            let filter = filter.per_worker();
             lines(&data[r.clone()])
                 .filter(|l| filter.accepts(l))
                 .count()
@@ -56,6 +57,10 @@ pub fn count_by(
     let merged = ranges
         .par_iter()
         .map(|r| {
+            let filter = filter.per_worker();
+            // The capture regex needs its own cache for the same reason the
+            // filter does; `captures` is called once per matching line.
+            let re = re.clone();
             let mut local: HashMap<String, usize> = HashMap::new();
             for line in lines(&data[r.clone()]) {
                 if !filter.accepts(line) {

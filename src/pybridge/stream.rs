@@ -90,6 +90,7 @@ impl ScanIterator {
                         window
                             .par_iter()
                             .map(|range| {
+                                let filter = filter.per_worker();
                                 let mut hits = Vec::new();
                                 let mut idx: u64 = 0;
                                 for line in lines(&data[range.clone()]) {

@@ -108,7 +108,7 @@ pub fn scan(source: &Source, filter: &LineFilter, opts: ScanOptions) -> Result<V
 
     let results: Vec<ChunkResult> = chunks
         .par_iter()
-        .map(|range| scan_chunk(&data[range.clone()], filter, cap))
+        .map(|range| scan_chunk(&data[range.clone()], &filter.per_worker(), cap))
         .collect();
 
     let total_hits: usize = results.iter().map(|r| r.hits.len()).sum();
