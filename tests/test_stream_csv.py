@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pathlib
 import time
+from typing import Callable
 
 import pytest
 
@@ -17,10 +18,12 @@ RECORDS = 20_000
 @pytest.fixture(scope="module")
 def sales_csv(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
     path = tmp_path_factory.mktemp("stream_csv") / "sales.csv"
-    with open(path, "w", encoding="utf-8", newline="") as handle:
-        handle.write("id,region,total\n")
-        for i in range(RECORDS):
-            handle.write(f"{i},{'EU' if i % 3 == 0 else 'US'},{i % 977}\n")
+    # Binary, like every other fixture in this suite: text mode would rewrite
+    # every \n as \r\n on Windows and the fixture would not be the same file on
+    # all three platforms.
+    rows = ["id,region,total"]
+    rows += [f"{i},{'EU' if i % 3 == 0 else 'US'},{i % 977}" for i in range(RECORDS)]
+    path.write_bytes(("\n".join(rows) + "\n").encode("utf-8"))
     return path
 
 
@@ -113,35 +116,42 @@ def test_errors_are_raised_at_construction_not_on_first_next(
         farser.iter_scan_csv(sales_csv, None, columns=["nope"])
 
 
-def test_a_headerless_file_uses_positional_names(tmp_path: pathlib.Path) -> None:
-    path = tmp_path / "headerless.csv"
-    path.write_text("1,EU\n2,US\n", encoding="utf-8")
+def test_a_headerless_file_uses_positional_names(
+    make_file: Callable[..., pathlib.Path]
+) -> None:
+    path = make_file("1,EU\n2,US\n", name="headerless.csv")
     got = list(farser.iter_scan_csv(path, {"c1": "EU"}, has_header=False))
     assert got == [{"c0": "1", "c1": "EU"}]
 
 
-def test_a_custom_delimiter_is_honoured(tmp_path: pathlib.Path) -> None:
-    path = tmp_path / "tabs.csv"
-    path.write_text("a\tb\n1\t2\n", encoding="utf-8")
+def test_a_custom_delimiter_is_honoured(make_file: Callable[..., pathlib.Path]) -> None:
+    path = make_file("a\tb\n1\t2\n", name="tabs.csv")
     assert list(farser.iter_scan_csv(path, None, delimiter="\t")) == [{"a": "1", "b": "2"}]
 
 
-def test_a_quoted_newline_does_not_split_the_record(tmp_path: pathlib.Path) -> None:
-    path = tmp_path / "quoted.csv"
-    path.write_text('a,b\n"one\ntwo",3\n', encoding="utf-8")
+def test_a_quoted_newline_does_not_split_the_record(
+    make_file: Callable[..., pathlib.Path]
+) -> None:
+    # This newline is *inside* a quoted field. Written in text mode on Windows it
+    # would become \r\n, farser would faithfully return the \r\n the file really
+    # contains, and the assertion would be about the test's own encoding rather
+    # than about record splitting. Hence `make_file`, which writes bytes.
+    path = make_file(b'a,b\n"one\ntwo",3\n', name="quoted.csv")
     assert list(farser.iter_scan_csv(path, None)) == [{"a": "one\ntwo", "b": "3"}]
 
 
-def test_a_late_parse_error_arrives_after_the_good_records(tmp_path: pathlib.Path) -> None:
+def test_a_late_parse_error_arrives_after_the_good_records(
+    make_file: Callable[..., pathlib.Path]
+) -> None:
     """Streaming changes what a mid-file error means, and that is worth pinning.
 
     ``scan_csv`` raises and the caller gets nothing. The iterator has already
     handed over everything that decoded cleanly, so the error can only surface on
     the ``next()`` that reaches the bad row — records are not retracted.
     """
-    path = tmp_path / "late.csv"
-    path.write_bytes(
-        b"a,b\n" + b"".join(f"{i},ok\n".encode() for i in range(9000)) + b"\xff\xfe,bad\n"
+    path = make_file(
+        b"a,b\n" + b"".join(f"{i},ok\n".encode() for i in range(9000)) + b"\xff\xfe,bad\n",
+        name="late.csv",
     )
 
     seen = []
@@ -156,7 +166,6 @@ def test_a_late_parse_error_arrives_after_the_good_records(tmp_path: pathlib.Pat
         farser.scan_csv(path, None)
 
 
-def test_an_empty_file_yields_nothing(tmp_path: pathlib.Path) -> None:
-    path = tmp_path / "empty.csv"
-    path.write_bytes(b"")
+def test_an_empty_file_yields_nothing(make_file: Callable[..., pathlib.Path]) -> None:
+    path = make_file(b"", name="empty.csv")
     assert list(farser.iter_scan_csv(path, None)) == []

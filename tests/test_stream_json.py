@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import pathlib
 import time
+from typing import Callable
 
 import pytest
 
@@ -17,20 +18,21 @@ RECORDS = 60_000
 def app_jsonl(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
     """Large enough to span several streaming chunks, so waves really wave."""
     path = tmp_path_factory.mktemp("stream_json") / "app.jsonl"
-    with open(path, "w", encoding="utf-8") as handle:
-        for i in range(RECORDS):
-            handle.write(
-                json.dumps(
-                    {
-                        "i": i,
-                        "level": "ERROR" if i % 7 == 0 else "INFO",
-                        "path": f"/api/v{i % 4}/x",
-                        "latency_ms": i % 991,
-                        "pad": "x" * 80,
-                    }
-                )
-                + "\n"
-            )
+    # Binary, like every fixture in this suite: text mode would rewrite \n as
+    # \r\n on Windows, and line numbering is one of the things being asserted.
+    lines = [
+        json.dumps(
+            {
+                "i": i,
+                "level": "ERROR" if i % 7 == 0 else "INFO",
+                "path": f"/api/v{i % 4}/x",
+                "latency_ms": i % 991,
+                "pad": "x" * 80,
+            }
+        )
+        for i in range(RECORDS)
+    ]
+    path.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
     return path
 
 
@@ -106,10 +108,11 @@ def test_abandoning_an_iterator_does_not_hang(app_jsonl: pathlib.Path) -> None:
     assert len(farser.scan_json(app_jsonl, None, limit=1)) == 1
 
 
-def test_skipped_counts_malformed_lines_once_exhausted(tmp_path: pathlib.Path) -> None:
+def test_skipped_counts_malformed_lines_once_exhausted(
+    make_file: Callable[..., pathlib.Path]
+) -> None:
     """`.skipped` grows as the producer works, so it is only final at the end."""
-    path = tmp_path / "ragged.jsonl"
-    path.write_text('{"a":1}\nnot json\n{"a":2}\nalso not json\n', encoding="utf-8")
+    path = make_file('{"a":1}\nnot json\n{"a":2}\nalso not json\n', name="ragged.jsonl")
 
     it = farser.iter_scan_json(path, None)
     records = list(it)
@@ -119,28 +122,31 @@ def test_skipped_counts_malformed_lines_once_exhausted(tmp_path: pathlib.Path) -
     assert farser.scan_json(path, None).skipped == 2
 
 
-def test_blank_lines_are_not_counted_as_malformed(tmp_path: pathlib.Path) -> None:
-    path = tmp_path / "blanks.jsonl"
-    path.write_text('\n\n{"a":1}\n\n', encoding="utf-8")
+def test_blank_lines_are_not_counted_as_malformed(
+    make_file: Callable[..., pathlib.Path]
+) -> None:
+    path = make_file('\n\n{"a":1}\n\n', name="blanks.jsonl")
     it = farser.iter_scan_json(path, None, line_numbers=True)
     assert list(it) == [(3, {"a": 1})]
     assert it.skipped == 0
 
 
-def test_strict_raises_with_the_absolute_line_number(tmp_path: pathlib.Path) -> None:
-    path = tmp_path / "strict.jsonl"
-    path.write_text('{"a":1}\n{"a":2}\nbroken\n', encoding="utf-8")
+def test_strict_raises_with_the_absolute_line_number(
+    make_file: Callable[..., pathlib.Path]
+) -> None:
+    path = make_file('{"a":1}\n{"a":2}\nbroken\n', name="strict.jsonl")
     with pytest.raises(farser.ParseError) as caught:
         list(farser.iter_scan_json(path, None, strict=True))
     # The offending line is the third, and a chunk-local number would say 0 or 1.
     assert "3" in str(caught.value)
 
 
-def test_a_late_strict_error_arrives_after_the_good_records(tmp_path: pathlib.Path) -> None:
+def test_a_late_strict_error_arrives_after_the_good_records(
+    make_file: Callable[..., pathlib.Path]
+) -> None:
     """Streaming cannot retract what it already handed over."""
-    path = tmp_path / "late.jsonl"
     good = "".join(f'{{"i":{i}}}\n' for i in range(50_000))
-    path.write_text(good + "broken\n", encoding="utf-8")
+    path = make_file(good + "broken\n", name="late.jsonl")
 
     seen = []
     with pytest.raises(farser.ParseError):
@@ -154,15 +160,16 @@ def test_a_late_strict_error_arrives_after_the_good_records(tmp_path: pathlib.Pa
         farser.scan_json(path, None, strict=True)
 
 
-def test_strict_withholds_records_after_the_bad_line(tmp_path: pathlib.Path) -> None:
+def test_strict_withholds_records_after_the_bad_line(
+    make_file: Callable[..., pathlib.Path]
+) -> None:
     """Stopping at the first bad line has to mean stopping.
 
     A chunk is filtered in one pass, so its hits include lines *after* the
     offending one. Those must not be delivered even though they are sitting in
     the same batch, or ``strict`` would not stop anywhere.
     """
-    path = tmp_path / "middle.jsonl"
-    path.write_text('{"i":0}\n{"i":1}\nbroken\n{"i":3}\n', encoding="utf-8")
+    path = make_file('{"i":0}\n{"i":1}\nbroken\n{"i":3}\n', name="middle.jsonl")
 
     seen = []
     with pytest.raises(farser.ParseError):
@@ -180,14 +187,14 @@ def test_errors_are_raised_at_construction_not_on_first_next(
         farser.iter_scan_json(app_jsonl, {"level__contain": "ERROR"})
 
 
-def test_an_empty_file_yields_nothing(tmp_path: pathlib.Path) -> None:
-    path = tmp_path / "empty.jsonl"
-    path.write_bytes(b"")
+def test_an_empty_file_yields_nothing(make_file: Callable[..., pathlib.Path]) -> None:
+    path = make_file(b"", name="empty.jsonl")
     assert list(farser.iter_scan_json(path, None)) == []
 
 
-def test_a_bare_scalar_line_is_converted_like_the_batch_api(tmp_path: pathlib.Path) -> None:
+def test_a_bare_scalar_line_is_converted_like_the_batch_api(
+    make_file: Callable[..., pathlib.Path]
+) -> None:
     """Legal JSONL, if unusual: a line need not be an object."""
-    path = tmp_path / "scalars.jsonl"
-    path.write_text('42\n"text"\n[1,2]\n', encoding="utf-8")
+    path = make_file('42\n"text"\n[1,2]\n', name="scalars.jsonl")
     assert list(farser.iter_scan_json(path, None)) == list(farser.scan_json(path, None))
