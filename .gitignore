@@ -20,6 +20,9 @@ wheels/
 # Benchmark fixtures (generated, can be gigabytes)
 /bench/data/
 
+# Working notes, kept locally rather than published
+/chat.md
+
 # Editors / OS
 .vscode/
 .idea/
