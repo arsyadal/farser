@@ -104,8 +104,16 @@ def cmd_top(args: argparse.Namespace) -> int:
         ignore_case=args.ignore_case,
         mmap=not args.no_mmap,
     )
-    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    # Ties break on the key either way, so the order is total and reproducible.
+    # `--asc` is not `reversed(descending)`: that would also reverse the tie
+    # break, putting keys in descending alphabetical order within a count.
+    if args.asc:
+        ranked = sorted(counts.items(), key=lambda kv: (kv[1], kv[0]))
+    else:
+        ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
     if args.limit:
+        # Applied after sorting, so with `--asc` this is the N rarest values —
+        # which is the point of asking for them.
         ranked = ranked[: args.limit]
     if args.json:
         _emit_json(dict(ranked))
@@ -231,6 +239,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_top.add_argument("-g", "--group", type=int, default=1, help="capture group (default: 1)")
     p_top.add_argument("-i", "--ignore-case", action="store_true")
     p_top.add_argument("-m", "--limit", type=int, metavar="N", help="show only the top N")
+    p_top.add_argument(
+        "--asc",
+        action="store_true",
+        help="rarest first; with --limit, the N rarest rather than the N most common",
+    )
     p_top.add_argument("--json", action="store_true", help="emit JSON instead of a table")
     p_top.set_defaults(func=cmd_top)
 

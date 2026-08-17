@@ -12,7 +12,7 @@ the repository as committed.
 | Rust core (`source`, `matcher`, `scan`, `agg`, `predicate`, `jsonl`, `csvfilter`) | 81 unit tests passing, no PyO3 dependency |
 | PyO3 bindings, exceptions, streaming iterators (lines, JSONL, CSV) | working |
 | Python layer, type stubs, `py.typed`, CLI | working |
-| Test suite | 153 pytest tests passing |
+| Test suite | 155 pytest tests passing |
 | `cargo fmt` / `cargo clippy -D warnings` | clean |
 | Docs: README, CHANGELOG, CONTRIBUTING | written |
 | CI workflow | green on Ubuntu/macOS/Windows × Python 3.9/3.13, plus MSRV |
@@ -277,7 +277,11 @@ Not started. In order:
 
 ## 5. Smaller follow-ups
 
-- `farser top` sorts by descending count then key; there is no `--asc`.
+- **Done:** `farser top --asc` shows the rarest values first. Not implemented as
+  `reversed(descending)`, which would also reverse the tie break and order keys
+  backwards within a count; both directions break ties on the key ascending. The
+  limit is applied after sorting, so `--asc -m 5` selects the five rarest rather
+  than truncating the common ones.
 - **Done:** `scan_csv` now has a streaming form, `iter_scan_csv`, and the
   `farser csv` command uses it. `scan_csv` is a thin wrapper over the same
   `stream_csv` driver, so the two cannot disagree about filtering, `limit`, or

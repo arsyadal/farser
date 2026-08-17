@@ -53,6 +53,25 @@ def test_top_renders_a_table(capsys, access_log: pathlib.Path) -> None:
     assert out.splitlines()[0].startswith("200")
 
 
+def test_top_asc_shows_the_rarest_first(capsys, access_log: pathlib.Path) -> None:
+    """`--asc` is not the descending order reversed.
+
+    Ties break on the key in both directions, so the rarest counts (404, 500,
+    503 — one each) come out in ascending key order, not descending. Reversing
+    the whole list would put 503 first.
+    """
+    code, out, _ = run(capsys, "top", str(access_log), r"\" (\d{3}) ", "--asc")
+    assert code == 0
+    keys = [line.split()[0] for line in out.splitlines()]
+    assert keys == ["404", "500", "503", "200"]
+
+
+def test_top_asc_with_limit_takes_the_rarest(capsys, access_log: pathlib.Path) -> None:
+    """The limit applies after sorting, so it selects rather than truncates."""
+    _, out, _ = run(capsys, "top", str(access_log), r"\" (\d{3}) ", "--asc", "-m", "1")
+    assert [line.split()[0] for line in out.splitlines()] == ["404"]
+
+
 def test_top_json_output(capsys, access_log: pathlib.Path) -> None:
     _, out, _ = run(capsys, "top", str(access_log), r"\" (\d{3}) ", "--json")
     assert json.loads(out) == {"200": 2, "404": 1, "500": 1, "503": 1}

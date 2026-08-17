@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`farser top --asc`** — rarest values first. With `--limit` this selects the N
+  rarest rather than truncating the N most common, since the limit is applied
+  after sorting. Ties break on the key ascending in both directions, so the order
+  is total and reproducible either way.
 - **`iter_scan_json()`** — the streaming counterpart to `scan_json()`. Chunks are
   filtered in parallel and released in chunk order, so records arrive in file
   order at the cost of one wave of buffering rather than the whole result set.
