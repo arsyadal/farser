@@ -139,7 +139,11 @@ def cmd_csv(args: argparse.Namespace) -> int:
     columns: Optional[List[str]] = (
         [c.strip() for c in args.columns.split(",")] if args.columns else None
     )
-    records = farser.scan_csv(
+    # Streamed rather than collected: piping a filtered export into another tool
+    # should not require holding the whole result set in memory first, and the
+    # first rows should appear straight away.
+    found = False
+    for record in farser.iter_scan_csv(
         args.path,
         _parse_where(args.where),
         limit=args.limit,
@@ -147,10 +151,10 @@ def cmd_csv(args: argparse.Namespace) -> int:
         delimiter=args.delimiter,
         columns=columns,
         mmap=not args.no_mmap,
-    )
-    for record in records:
+    ):
+        found = True
         _emit_json(record)
-    return 0 if records else 1
+    return 0 if found else 1
 
 
 def cmd_info(args: argparse.Namespace) -> int:

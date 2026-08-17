@@ -181,6 +181,7 @@ python bench/benchmark.py bench/data/small.log --runs 5 --markdown
 | `iter_scan(path, pattern, **kw)` | lazy iterator |
 | `scan_json(path, where=None, **kw)` | `RecordSet` |
 | `scan_csv(path, where=None, **kw)` | `RecordSet` |
+| `iter_scan_csv(path, where=None, **kw)` | lazy iterator |
 | `csv_headers(path, delimiter=",")` | `list[str]` |
 | `info(path)` | `FileInfo` |
 | `set_threads(n)` / `threads()` | thread pool control |
@@ -228,8 +229,9 @@ than the match itself.
   legally contain a newline, so splitting on byte offsets would produce wrong
   records rather than merely slow ones. Predicate evaluation is still parallel,
   but expect CSV throughput to trail raw line scanning.
-- **`scan()` materialises every match.** Use `limit`, or `iter_scan()`, for
-  open-ended queries against very large files.
+- **`scan()` and `scan_csv()` materialise every match.** Use `limit`, or the
+  streaming form — `iter_scan()` and `iter_scan_csv()` — for open-ended queries
+  against very large files. `scan_json()` has no streaming form yet.
 - **`set_threads()` must be called before the first scan.** The pool is built
   once and is immutable afterwards.
 

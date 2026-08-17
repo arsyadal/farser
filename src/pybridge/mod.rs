@@ -31,7 +31,7 @@ use crate::scan::{self as core_scan, Hit, ScanOptions};
 use crate::source::{count_lines, Source};
 
 use convert::{object_to_py, parse_filter, value_to_py};
-use stream::ScanIterator;
+use stream::{CsvIterator, ScanIterator};
 
 /// Opens a source and builds a line filter, the preamble shared by the raw
 /// scanning entry points.
@@ -255,8 +255,9 @@ fn scan_csv(
         columns,
     };
 
-    let records =
-        py.detach(|| crate::in_pool(|| csvfilter::scan_csv(&source, &predicates, &opts)))?;
+    // No `in_pool` here: `stream_csv`, which `scan_csv` is built on, enters the
+    // pool per batch. See the comment there.
+    let records = py.detach(|| csvfilter::scan_csv(&source, &predicates, &opts))?;
 
     let list = PyList::empty(py);
     let numbers = PyList::empty(py);
@@ -270,6 +271,35 @@ fn scan_csv(
     out.set_item("line_numbers", numbers)?;
     out.set_item("skipped", 0u64)?;
     Ok(out.into_any().unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    path, filter_json, *, limit=None, has_header=true, delimiter=",",
+    columns=None, record_numbers=false, mmap=true,
+))]
+#[allow(clippy::too_many_arguments)]
+fn iter_scan_csv(
+    py: Python<'_>,
+    path: PathBuf,
+    filter_json: &str,
+    limit: Option<usize>,
+    has_header: bool,
+    delimiter: &str,
+    columns: Option<Vec<String>>,
+    record_numbers: bool,
+    mmap: bool,
+) -> PyResult<CsvIterator> {
+    let delimiter = single_byte(delimiter, "delimiter")?;
+    let entries = parse_filter(filter_json)?;
+    let opts = CsvOptions {
+        limit,
+        has_header,
+        delimiter,
+        columns,
+    };
+    let iterator = py.detach(|| CsvIterator::spawn(path, entries, opts, record_numbers, mmap))?;
+    Ok(iterator)
 }
 
 #[pyfunction]
@@ -334,6 +364,7 @@ fn single_byte(value: &str, what: &str) -> PyResult<u8> {
 fn _farser(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", crate::VERSION)?;
     m.add_class::<ScanIterator>()?;
+    m.add_class::<CsvIterator>()?;
     errors::register(m)?;
 
     m.add_function(wrap_pyfunction!(scan, m)?)?;
@@ -342,6 +373,7 @@ fn _farser(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(iter_scan, m)?)?;
     m.add_function(wrap_pyfunction!(scan_json, m)?)?;
     m.add_function(wrap_pyfunction!(scan_csv, m)?)?;
+    m.add_function(wrap_pyfunction!(iter_scan_csv, m)?)?;
     m.add_function(wrap_pyfunction!(csv_headers, m)?)?;
     m.add_function(wrap_pyfunction!(info, m)?)?;
     m.add_function(wrap_pyfunction!(set_threads, m)?)?;

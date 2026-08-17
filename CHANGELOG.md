@@ -6,6 +6,33 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`iter_scan_csv()`** — the streaming counterpart to `scan_csv()`, which
+  materialises every hit. A background thread decodes and filters ahead of the
+  consumer behind a bounded queue, so memory stays flat on a permissive filter
+  over a large export. Records arrive in file order, since CSV is decoded
+  sequentially anyway. Pass `record_numbers=True` for `(record_no, record)`
+  tuples. The `farser csv` CLI command now streams too.
+
+  Reading every record of a 0.13 GiB, 3.2 M-record CSV:
+
+  | | peak RSS | first record | total |
+  |---|---|---|---|
+  | `scan_csv` | 913 MiB | 16.4 s | 16.4 s |
+  | `iter_scan_csv` | 177 MiB | 0.004 s | 1.8 s |
+
+  The memory figure is the intended effect. The 9× on total time is a side
+  effect of it, and only applies to a consumer that does not retain what it is
+  given: 3.2 M dicts held at once cost far more to allocate than the same 3.2 M
+  created and released one at a time. Code that collects the iterator into a
+  list will see `scan_csv`'s numbers, as it should.
+
+  A mid-file parse error behaves differently from the collecting call by
+  necessity: records that already decoded cleanly have been handed over, so the
+  `ParseError` surfaces on the `next()` that reaches the bad row rather than
+  instead of any results.
+
 ### Fixed
 
 - **`count_by()` is roughly 3.5× faster** (0.90 → 2.8–3.9 GiB/s on a 0.5 GiB

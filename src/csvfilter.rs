@@ -55,11 +55,39 @@ pub struct CsvRecord {
 }
 
 /// Filters a CSV file, returning matching records in file order.
+///
+/// Every hit is materialised. On a file where the filter keeps a large fraction
+/// of a big input, prefer [`stream_csv`], which holds one batch at a time.
 pub fn scan_csv(
     source: &Source,
     filters: &PredicateSet,
     opts: &CsvOptions,
 ) -> Result<Vec<CsvRecord>> {
+    let mut out = Vec::new();
+    stream_csv(source, filters, opts, |batch| {
+        out.extend(batch);
+        true
+    })?;
+    Ok(out)
+}
+
+/// Drives the decode → filter → project pipeline, handing each surviving batch
+/// to `sink` in file order.
+///
+/// `sink` returns `false` to stop early — the streaming iterator uses that when
+/// its consumer goes away. [`scan_csv`] is a thin wrapper that appends every
+/// batch to one vector, so the batch and streaming paths cannot drift apart on
+/// how a filter is applied, how `limit` is counted, or how columns are
+/// projected.
+pub fn stream_csv<F>(
+    source: &Source,
+    filters: &PredicateSet,
+    opts: &CsvOptions,
+    mut sink: F,
+) -> Result<()>
+where
+    F: FnMut(Vec<CsvRecord>) -> bool,
+{
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(opts.has_header)
         .delimiter(opts.delimiter)
@@ -79,18 +107,10 @@ pub fn scan_csv(
         Vec::new()
     };
 
-    if let Some(wanted) = &opts.columns {
-        if opts.has_header {
-            if let Some(missing) = wanted.iter().find(|c| !headers.contains(c)) {
-                return Err(Error::predicate(format!(
-                    "column {missing:?} is not in the header: {}",
-                    headers.join(", ")
-                )));
-            }
-        }
-    }
+    check_headers(&headers, opts)?;
 
-    let mut out: Vec<CsvRecord> = Vec::new();
+    // Counted across batches, because `limit` is a limit on the whole scan.
+    let mut emitted: usize = 0;
     // Held as an already-wrapped `Value::Object` rather than a bare `Map`: the
     // predicates evaluate against a `Value`, and wrapping at filter time meant
     // cloning the whole map once per record just to build the wrapper.
@@ -110,25 +130,44 @@ pub fn scan_csv(
 
         let flush = !has_more || batch.len() >= BATCH_RECORDS;
         if flush && !batch.is_empty() {
-            let mut kept: Vec<(u64, Value)> = std::mem::take(&mut batch)
-                .into_par_iter()
-                .filter(|(_, value)| filters.is_empty() || filters.matches(value))
-                .collect();
+            let taken = std::mem::take(&mut batch);
+            // The pool is entered here, per batch, rather than around this whole
+            // function: `sink` may block waiting for a slow consumer, and doing
+            // that on a rayon worker parks a thread the pool is counting on.
+            // Decoding and handing over therefore stay on the calling thread.
+            let mut kept: Vec<(u64, Value)> = crate::in_pool(|| {
+                taken
+                    .into_par_iter()
+                    .filter(|(_, value)| filters.is_empty() || filters.matches(value))
+                    .collect()
+            });
             // `into_par_iter().filter().collect()` on a Vec preserves order, but
             // sorting makes that guarantee explicit rather than incidental.
             kept.sort_by_key(|(n, _)| *n);
 
+            let mut ready: Vec<CsvRecord> = Vec::with_capacity(kept.len());
             for (n, value) in kept {
-                if opts.limit.is_some_and(|l| out.len() >= l) {
-                    return Ok(out);
+                if opts.limit.is_some_and(|l| emitted >= l) {
+                    break;
                 }
+                emitted += 1;
                 let Value::Object(fields) = value else {
                     unreachable!("every batch entry is built as Value::Object")
                 };
-                out.push(CsvRecord {
+                ready.push(CsvRecord {
                     record_no: n,
                     fields: project(fields, opts.columns.as_deref()),
                 });
+            }
+
+            let done = opts.limit.is_some_and(|l| emitted >= l);
+            // An empty batch is not worth a hand-off, and the sink is under no
+            // obligation to tolerate one.
+            if !ready.is_empty() && !sink(ready) {
+                return Ok(());
+            }
+            if done {
+                return Ok(());
             }
             batch = Vec::with_capacity(BATCH_RECORDS);
         }
@@ -138,7 +177,38 @@ pub fn scan_csv(
         }
     }
 
-    Ok(out)
+    Ok(())
+}
+
+/// Validates `opts.columns` against the file's header without scanning it.
+///
+/// The streaming iterator calls this before it starts its producer thread, so a
+/// misspelled column name raises at the call that created the iterator rather
+/// than on the first `next()` — which is where `scan_csv` reports it, and where
+/// callers will look.
+pub fn check_columns(source: &Source, opts: &CsvOptions) -> Result<()> {
+    if opts.columns.is_none() || !opts.has_header {
+        return Ok(());
+    }
+    check_headers(&headers(source, opts.delimiter)?, opts)
+}
+
+/// A headerless file has nothing to check against, so positional names are
+/// accepted as given.
+fn check_headers(headers: &[String], opts: &CsvOptions) -> Result<()> {
+    let Some(wanted) = &opts.columns else {
+        return Ok(());
+    };
+    if !opts.has_header {
+        return Ok(());
+    }
+    if let Some(missing) = wanted.iter().find(|c| !headers.contains(c)) {
+        return Err(Error::predicate(format!(
+            "column {missing:?} is not in the header: {}",
+            headers.join(", ")
+        )));
+    }
+    Ok(())
 }
 
 /// Reads just the header row.
@@ -384,6 +454,86 @@ delta,500,45
             got.iter().map(|r| r.record_no).collect::<Vec<_>>(),
             expected
         );
+    }
+
+    #[test]
+    fn streaming_hands_over_more_than_one_batch() {
+        // The point of streaming is that the caller sees results before the file
+        // has been read, so the record count alone is not enough: the sink has
+        // to be called repeatedly.
+        let mut text = String::from("i\n");
+        for i in 0..(BATCH_RECORDS * 2 + 17) {
+            text.push_str(&format!("{i}\n"));
+        }
+        let mut batches = 0;
+        let mut seen = Vec::new();
+        stream_csv(
+            &src(&text),
+            &PredicateSet::default(),
+            &CsvOptions::default(),
+            |batch| {
+                batches += 1;
+                seen.extend(batch.iter().map(|r| r.record_no));
+                true
+            },
+        )
+        .unwrap();
+
+        assert!(batches > 1, "everything arrived in one batch");
+        assert_eq!(seen.len(), BATCH_RECORDS * 2 + 17);
+        assert!(seen.windows(2).all(|w| w[0] < w[1]), "not in file order");
+    }
+
+    #[test]
+    fn streaming_stops_when_the_sink_says_so() {
+        // Modelling a consumer that was dropped: the rest of the file must not
+        // be decoded.
+        let mut text = String::from("i\n");
+        for i in 0..(BATCH_RECORDS * 4) {
+            text.push_str(&format!("{i}\n"));
+        }
+        let mut batches = 0;
+        stream_csv(
+            &src(&text),
+            &PredicateSet::default(),
+            &CsvOptions::default(),
+            |_| {
+                batches += 1;
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(batches, 1);
+    }
+
+    #[test]
+    fn a_limit_is_counted_across_batches_not_within_one() {
+        // `limit` used to be checked against the length of the output vector,
+        // which only worked because there was a single vector. Streaming has one
+        // per batch, so the count has to outlive them.
+        let mut text = String::from("i\n");
+        for i in 0..(BATCH_RECORDS * 3) {
+            text.push_str(&format!("{i}\n"));
+        }
+        let source = src(&text);
+        let want = BATCH_RECORDS + 5;
+        let opts = CsvOptions {
+            limit: Some(want),
+            ..Default::default()
+        };
+
+        let mut seen = Vec::new();
+        stream_csv(&source, &PredicateSet::default(), &opts, |batch| {
+            seen.extend(batch.iter().map(|r| r.record_no));
+            true
+        })
+        .unwrap();
+        assert_eq!(seen.len(), want);
+        assert_eq!(*seen.last().unwrap(), want as u64);
+
+        // And the collecting wrapper has to agree with it.
+        let got = scan_csv(&source, &PredicateSet::default(), &opts).unwrap();
+        assert_eq!(got.len(), want);
     }
 
     #[test]

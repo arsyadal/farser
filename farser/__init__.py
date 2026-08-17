@@ -37,6 +37,7 @@ from typing import (
 
 from . import _farser
 from ._farser import (
+    CsvIterator,
     FarserError,
     FileError,
     FilterError,
@@ -54,6 +55,7 @@ __all__ = [
     "iter_scan",
     "scan_json",
     "scan_csv",
+    "iter_scan_csv",
     "csv_headers",
     "info",
     "set_threads",
@@ -61,6 +63,7 @@ __all__ = [
     "FileInfo",
     "RecordSet",
     "ScanIterator",
+    "CsvIterator",
     "FarserError",
     "PatternError",
     "FilterError",
@@ -415,6 +418,66 @@ def scan_csv(
         mmap=bool(mmap),
     )
     return RecordSet(raw["records"], raw["line_numbers"], raw["skipped"])
+
+
+def iter_scan_csv(
+    path: StrPath,
+    where: Optional[Mapping[str, Any]] = None,
+    *,
+    limit: Optional[int] = None,
+    has_header: bool = True,
+    delimiter: str = ",",
+    columns: Optional[Sequence[str]] = None,
+    record_numbers: bool = False,
+    mmap: bool = True,
+) -> Iterator[Any]:
+    """Streams matching CSV records instead of collecting them.
+
+    :func:`scan_csv` builds one dict per hit before returning any of them, which
+    is fine for a report and wrong for an export: a permissive filter over a
+    multi-gigabyte CSV materialises the whole result set. This yields records as
+    they are decoded, with a background thread reading ahead and a bounded queue
+    applying backpressure, so memory stays flat.
+
+    Records arrive in file order — CSV is decoded sequentially, so there is no
+    reordering to undo.
+
+    Args:
+        where: Filter mapping, exactly as :func:`scan_csv`. ``None`` yields every
+            record.
+        limit: Stop after this many matching records.
+        has_header: Treat the first row as column names.
+        delimiter: Single-character field separator.
+        columns: Keep only these columns.
+        record_numbers: Yield ``(record_no, record)`` tuples. Record numbers are
+            1-based and do not count the header row, matching
+            ``RecordSet.line_numbers``.
+        mmap: See :func:`scan`.
+
+    Raises:
+        FilterError: ``where`` names an unknown operator, or ``columns`` names a
+            column that is not in the header. Both are raised here rather than on
+            the first ``next()``.
+        ParseError: A malformed record. Records already yielded stay yielded; the
+            error surfaces on the ``next()`` that reaches the bad row.
+
+    Returns:
+        An iterator of dicts, or of ``(record_no, dict)`` tuples.
+    """
+    if not isinstance(delimiter, str):
+        raise TypeError(f"delimiter must be a string, not {type(delimiter).__name__}")
+    if columns is not None:
+        columns = [str(c) for c in columns]
+    return _farser.iter_scan_csv(
+        _check_path(path),
+        _encode_filter(where),
+        limit=_check_limit(limit),
+        has_header=bool(has_header),
+        delimiter=delimiter,
+        columns=columns,
+        record_numbers=bool(record_numbers),
+        mmap=bool(mmap),
+    )
 
 
 def csv_headers(path: StrPath, *, delimiter: str = ",", mmap: bool = True) -> List[str]:

@@ -9,10 +9,10 @@ the repository as committed.
 
 | Area | Status |
 |---|---|
-| Rust core (`source`, `matcher`, `scan`, `agg`, `predicate`, `jsonl`, `csvfilter`) | 71 unit tests passing, no PyO3 dependency |
+| Rust core (`source`, `matcher`, `scan`, `agg`, `predicate`, `jsonl`, `csvfilter`) | 78 unit tests passing, no PyO3 dependency |
 | PyO3 bindings, exceptions, streaming iterator | working |
 | Python layer, type stubs, `py.typed`, CLI | working |
-| Test suite | 122 pytest tests passing |
+| Test suite | 136 pytest tests passing |
 | `cargo fmt` / `cargo clippy -D warnings` | clean |
 | Docs: README, CHANGELOG, CONTRIBUTING | written |
 | CI workflow | green on Ubuntu/macOS/Windows × Python 3.9/3.13, plus MSRV |
@@ -278,8 +278,23 @@ Not started. In order:
 ## 5. Smaller follow-ups
 
 - `farser top` sorts by descending count then key; there is no `--asc`.
-- `scan_csv` has no streaming equivalent of `iter_scan`; a large CSV result set
-  still materialises fully.
+- **Done:** `scan_csv` now has a streaming form, `iter_scan_csv`, and the
+  `farser csv` command uses it. `scan_csv` is a thin wrapper over the same
+  `stream_csv` driver, so the two cannot disagree about filtering, `limit`, or
+  column projection. Reading all 3.2 M records of a 0.13 GiB CSV: peak RSS
+  913 → 177 MiB, first record 16.4 s → 0.004 s, total 16.4 s → 1.8 s. The last
+  figure only holds for a consumer that releases what it is given; see
+  `CHANGELOG.md`. Two things came out of building it and are worth knowing:
+  - The pool is entered per batch, inside `stream_csv`, rather than around the
+    whole scan. The sink can block waiting for a slow consumer, and doing that
+    on a rayon worker parks a thread the pool is counting on.
+  - A mid-file parse error means something different when streaming: the records
+    that already decoded have been handed over, so `ParseError` arrives on the
+    `next()` that reaches the bad row instead of replacing the whole result.
+    `tests/test_stream_csv.py` pins this.
+- `scan_json` still has no streaming form. The same shape would work — JSONL is
+  one record per line, so the wave scheme in `ScanIterator` applies directly
+  rather than the sequential producer CSV needs.
 - The `chunks=` argument is exposed on the raw `_farser` module for tests but
   is deliberately absent from the public Python API. Keep it that way.
 - Arrow / Polars zero-copy export is deferred to v1.1; see `CHANGELOG.md`.

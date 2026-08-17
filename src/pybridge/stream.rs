@@ -19,8 +19,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 use rayon::prelude::*;
 
+use crate::csvfilter::{self, CsvOptions, CsvRecord};
 use crate::error::{Error as CoreError, Result as CoreResult};
 use crate::matcher::{LineFilter, MatchOptions};
+use crate::predicate::PredicateSet;
 use crate::scan::chunk_ranges;
 use crate::source::{lines, Source};
 
@@ -188,6 +190,121 @@ impl ScanIterator {
                 }
                 Err(_) => {
                     // Producer finished and dropped its sender.
+                    slf.finished = true;
+                    return Err(PyStopIteration::new_err(()));
+                }
+            }
+        }
+    }
+}
+
+type CsvBatch = Vec<CsvRecord>;
+type CsvMessage = Result<CsvBatch, CoreError>;
+
+/// Iterator over matching CSV records, produced by `farser.iter_scan_csv`.
+///
+/// `scan_csv` materialises every hit, which is the same problem `iter_scan`
+/// solves for line scanning: a filter that keeps most of a multi-gigabyte export
+/// builds one Python dict per record before the caller sees any of them. Here a
+/// background thread decodes and filters ahead of the consumer, and a bounded
+/// channel stops it from running away.
+///
+/// Ordering needs no special handling. CSV is decoded sequentially — a quoted
+/// field may contain a newline, so it cannot be split by byte offset — so the
+/// records reach the channel in file order by construction. That is why there
+/// are no waves here, unlike [`ScanIterator`].
+#[pyclass(module = "farser._farser")]
+pub struct CsvIterator {
+    rx: Receiver<CsvMessage>,
+    buffer: std::vec::IntoIter<CsvRecord>,
+    with_record_numbers: bool,
+    finished: bool,
+}
+
+impl CsvIterator {
+    /// Opens the source, compiles the filter, and starts the producer thread.
+    pub fn spawn(
+        path: PathBuf,
+        filter_entries: Vec<(String, serde_json::Value)>,
+        opts: CsvOptions,
+        with_record_numbers: bool,
+        allow_mmap: bool,
+    ) -> CoreResult<Self> {
+        // All three of these are validated here rather than on the producer
+        // thread so that a bad path, a bad filter, or a misspelled column name
+        // raises at the call that created the iterator — where `scan_csv` raises
+        // it, and where the caller will look for it.
+        let source = Source::open(&path, allow_mmap)?;
+        let predicates = PredicateSet::compile(filter_entries)?;
+        csvfilter::check_columns(&source, &opts)?;
+
+        let (tx, rx) = bounded::<CsvMessage>(CHANNEL_DEPTH);
+
+        thread::Builder::new()
+            .name("farser-csv-stream".into())
+            .spawn(move || {
+                let outcome = csvfilter::stream_csv(&source, &predicates, &opts, |batch| {
+                    // A send error means the consumer went away — the iterator
+                    // was dropped or garbage collected. Returning false stops
+                    // the decode rather than reading the rest of a file nobody
+                    // is waiting for.
+                    tx.send(Ok(batch)).is_ok()
+                });
+                if let Err(e) = outcome {
+                    // A malformed record part-way through. Whatever was already
+                    // delivered stays delivered; the failure surfaces on the
+                    // next `next()`, which is the earliest the consumer could
+                    // have learned about it anyway.
+                    let _ = tx.send(Err(e));
+                }
+            })
+            .map_err(|e| CoreError::config(format!("could not start csv scan thread: {e}")))?;
+
+        Ok(Self {
+            rx,
+            buffer: Vec::new().into_iter(),
+            with_record_numbers,
+            finished: false,
+        })
+    }
+}
+
+#[pymethods]
+impl CsvIterator {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(mut slf: PyRefMut<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        if slf.finished {
+            return Err(PyStopIteration::new_err(()));
+        }
+
+        loop {
+            if let Some(record) = slf.buffer.next() {
+                let fields = crate::pybridge::convert::object_to_py(py, &record.fields)?;
+                return if slf.with_record_numbers {
+                    Ok((record.record_no, fields)
+                        .into_pyobject(py)?
+                        .into_any()
+                        .unbind())
+                } else {
+                    Ok(fields.into_any().unbind())
+                };
+            }
+
+            // Same reasoning as `ScanIterator::__next__`: waiting on the
+            // producer must not hold the GIL, and nothing GIL-bound may cross
+            // into `detach`.
+            let rx = slf.rx.clone();
+            let message = py.detach(move || rx.recv());
+            match message {
+                Ok(Ok(batch)) => slf.buffer = batch.into_iter(),
+                Ok(Err(e)) => {
+                    slf.finished = true;
+                    return Err(e.into());
+                }
+                Err(_) => {
                     slf.finished = true;
                     return Err(PyStopIteration::new_err(()));
                 }
