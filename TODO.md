@@ -113,7 +113,7 @@ toolchain to avoid the noise.
 
 ---
 
-## 2. Performance: one defect fixed, two still open
+## 2. Performance: three defects fixed, one claim retracted, one deferred
 
 ### Fixed: the scan did not scale across cores
 
@@ -143,18 +143,98 @@ not repeating:
   which is faster than the machine's memory bus — that impossibility is the
   only reason it was caught. Use `std::hint::black_box`.
 
-### Still open: `count_by` allocates per match
+### Fixed: `count_by` scanned every line twice and allocated per match
 
-`count_by` barely moved (0.62 → 0.90 GiB/s) because it builds an owned `String`
-per matching line and inserts it into a `HashMap`. Interning the capture bytes,
-or keying the map on `&[u8]` and only converting at the end, is the fix.
+`count_by` used to sit at 0.90 GiB/s while `count` ran at 11. The cause named
+here previously — the owned `String` per matching line — was **not** the main
+one. Measured on the 0.5 GiB fixture, best of 5, two alternating rounds:
 
-### Still open: `PredicateSet` shares a regex the same way
+| Build | Throughput |
+|---|---|
+| before | 0.89 – 0.94 GiB/s |
+| byte keys alone | 0.80 GiB/s — *slower* |
+| + `captures_read`, one pass | 2.74 GiB/s |
+| + byte keys again | 2.78 – 3.89 GiB/s |
 
-`Op::Regex` in `predicate.rs` is shared across the parallel loops in
-`jsonl.rs` and `csvfilter.rs`, which is exactly the defect fixed above. It only
-bites when a `__regex` filter is used, which is why it was not caught by the
-line-scanning benchmark.
+The spread on the last row is the machine, not the build: it widens whenever
+something else has been competing for the page cache. Generating the JSONL and
+CSV fixtures below is enough to do it, so delete them before re-measuring the
+line scanner.
+
+Three things were wrong, in descending order of cost:
+
+1. **Every line was scanned twice.** The loop called `filter.accepts(line)` and
+   then `re.captures(line)` — against the *same* compiled regex, because
+   `count_by` takes its regex from the filter. The first pass answers a question
+   the second one already answers.
+2. **`captures()` allocates.** It returns a fresh capture-slot vector per call.
+   `capture_locations()` + `captures_read()` reuse one buffer for the whole
+   chunk.
+3. **The `String` key.** Worth nothing on its own — it measured *slower* — and
+   worth about 25 % once the two costs above were gone and it was no longer
+   hidden behind them.
+
+An inverted filter now returns an empty histogram without scanning at all: the
+lines it accepts are the ones the pattern did not match, and those have no
+capture to contribute. That was already the result; it just took a full pass
+over the file to arrive at it.
+
+The order matters more than the numbers. Optimising item 3 first, which is what
+this file used to tell you to do, made the program slower and would have looked
+like a dead end.
+
+### Retracted: `PredicateSet` sharing a regex is not a defect in practice
+
+This file previously claimed the shared `Op::Regex` in `jsonl.rs` and
+`csvfilter.rs` was "exactly the defect fixed above". It was implemented,
+measured, and reverted. Thread scaling on a 0.5 GiB JSONL fixture with a
+`__regex` filter, best of 3:
+
+| threads | shared | per-worker clone |
+|---|---|---|
+| 1 | 0.19 GiB/s | 0.19 GiB/s |
+| 2 | 0.30 GiB/s | 0.32 GiB/s |
+| 4 | 0.64 GiB/s | 0.63 GiB/s |
+| 8 | 0.74 GiB/s | 0.75 GiB/s |
+
+Identical, and already scaling ~3.9× across 8 cores. The contention the line
+scanner suffers from is a per-call checkout from the regex crate's scratch
+pool, and it dominates only when the calls are both frequent *and* individually
+cheap — in the line scanner, `is_match` on a short line is the entire per-line
+cost. Here every predicate evaluation is preceded by parsing the record, which
+costs tens of times more, so the checkout is never the dominant term. On CSV the
+`map_init` version measured slightly *slower* than a plain `filter`.
+
+The lesson generalises: "same shape as a known defect" is a hypothesis, not a
+finding. The fix was reverted rather than kept as harmless insurance, because it
+required `Clone` on every `Op` — owned `Value`s and field paths — for no
+measured gain.
+
+### Fixed: `scan_csv` cloned every record's field map
+
+Found while measuring the item above. Predicates evaluate against a `Value`, and
+the filter built its wrapper with `Value::Object(fields.clone())` — a full copy
+of every record's field map, discarded immediately afterwards. Batches now carry
+the `Value` directly and unwrap it once, on the records that survive. On a
+0.13 GiB CSV, 3.2 M records, best of 2:
+
+| Filter | before | after |
+|---|---|---|
+| `region=ZZ` (equality) | 1.40 s | 1.06 s |
+| `customer__regex` | 1.63 s | 1.24 s |
+
+The fixtures for the two sections above are not in `bench/data` — that directory
+is ignored, and leaving half a gigabyte of each behind is what skewed the line
+scanner. Regenerate them when needed and delete them afterwards:
+
+```bash
+python bench/generate_logs.py --size 512MB --format jsonl --out bench/data/app.jsonl
+python bench/generate_logs.py --size 128MB --format csv --out bench/data/sales_small.csv
+```
+
+The full-size CSV (`--size 512MB`, 12.6 M records) is too slow to iterate on:
+`scan_csv` materialises every hit, so a single filter run takes minutes. 128 MiB
+is enough to see the difference.
 
 ### Considered and not done: whole-buffer search
 

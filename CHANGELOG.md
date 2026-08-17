@@ -6,6 +6,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`count_by()` is roughly 3.5× faster** (0.90 → 2.8–3.9 GiB/s on a 0.5 GiB
+  log). It was scanning every line twice — once to test the filter, once to
+  extract the capture — against the same compiled regex, and `captures()`
+  allocated a fresh slot vector per call. It now makes one pass with a reused
+  capture buffer. An inverted filter returns an empty histogram immediately
+  instead of scanning the file to reach the same answer.
+- **`scan_csv()` no longer copies every record it examines.** Building the value
+  the predicates evaluate against cloned each record's whole field map. About
+  25 % faster on a 3.2 M-record file.
+
 ### Planned
 
 - **Zero-copy Apache Arrow export.** Returning results as an Arrow table would
