@@ -314,6 +314,34 @@ mod tests {
     }
 
     #[test]
+    fn a_regex_predicate_is_identical_at_every_chunk_count() {
+        // `Op::Regex` is the only predicate carrying mutable scratch state, so
+        // it is the one that could misbehave under parallel evaluation — and
+        // the predicate set really is shared across the chunk workers.
+        let text: String = (0..800)
+            .map(|i| format!("{{\"path\":\"/api/v{}/x\"}}\n", i % 4))
+            .collect();
+        let expected: Vec<u64> = (0..800u64).filter(|i| i % 4 != 0).map(|i| i + 1).collect();
+
+        for chunks in [1, 2, 9, 128] {
+            let (records, _) = scan_json(
+                &src(&text),
+                &preds(vec![("path__regex", json!(r"/api/v[123]/"))]),
+                JsonOptions {
+                    chunks,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                records.iter().map(|r| r.line_no).collect::<Vec<_>>(),
+                expected,
+                "chunks={chunks}"
+            );
+        }
+    }
+
+    #[test]
     fn limit_takes_the_first_records() {
         let (records, _) = scan_json(
             &src(SAMPLE),

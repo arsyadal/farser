@@ -91,7 +91,10 @@ pub fn scan_csv(
     }
 
     let mut out: Vec<CsvRecord> = Vec::new();
-    let mut batch: Vec<(u64, Map<String, Value>)> = Vec::with_capacity(BATCH_RECORDS);
+    // Held as an already-wrapped `Value::Object` rather than a bare `Map`: the
+    // predicates evaluate against a `Value`, and wrapping at filter time meant
+    // cloning the whole map once per record just to build the wrapper.
+    let mut batch: Vec<(u64, Value)> = Vec::with_capacity(BATCH_RECORDS);
     let mut record_no: u64 = 0;
     let mut raw = csv::StringRecord::new();
 
@@ -102,25 +105,26 @@ pub fn scan_csv(
 
         if has_more {
             record_no += 1;
-            batch.push((record_no, to_map(&raw, &headers)));
+            batch.push((record_no, Value::Object(to_map(&raw, &headers))));
         }
 
         let flush = !has_more || batch.len() >= BATCH_RECORDS;
         if flush && !batch.is_empty() {
-            let mut kept: Vec<(u64, Map<String, Value>)> = std::mem::take(&mut batch)
+            let mut kept: Vec<(u64, Value)> = std::mem::take(&mut batch)
                 .into_par_iter()
-                .filter(|(_, fields)| {
-                    filters.is_empty() || filters.matches(&Value::Object(fields.clone()))
-                })
+                .filter(|(_, value)| filters.is_empty() || filters.matches(value))
                 .collect();
             // `into_par_iter().filter().collect()` on a Vec preserves order, but
             // sorting makes that guarantee explicit rather than incidental.
             kept.sort_by_key(|(n, _)| *n);
 
-            for (n, fields) in kept {
+            for (n, value) in kept {
                 if opts.limit.is_some_and(|l| out.len() >= l) {
                     return Ok(out);
                 }
+                let Value::Object(fields) = value else {
+                    unreachable!("every batch entry is built as Value::Object")
+                };
                 out.push(CsvRecord {
                     record_no: n,
                     fields: project(fields, opts.columns.as_deref()),
@@ -354,6 +358,32 @@ delta,500,45
             assert_eq!(rec.record_no, i as u64 + 1);
             assert_eq!(rec.fields["i"], json!(i.to_string()));
         }
+    }
+
+    #[test]
+    fn a_regex_predicate_holds_across_batch_boundaries() {
+        // `Op::Regex` is the only predicate carrying mutable scratch state, so
+        // it is the one that could misbehave under parallel evaluation. The
+        // input spans several batches so rayon really does split it.
+        let mut text = String::from("i,path\n");
+        for i in 0..(BATCH_RECORDS * 2 + 17) {
+            text.push_str(&format!("{i},/api/v{}/x\n", i % 4));
+        }
+        let got = scan_csv(
+            &src(&text),
+            &preds(vec![("path__regex", json!(r"/api/v[123]/"))]),
+            &CsvOptions::default(),
+        )
+        .unwrap();
+
+        let expected: Vec<u64> = (0..(BATCH_RECORDS * 2 + 17) as u64)
+            .filter(|i| i % 4 != 0)
+            .map(|i| i + 1)
+            .collect();
+        assert_eq!(
+            got.iter().map(|r| r.record_no).collect::<Vec<_>>(),
+            expected
+        );
     }
 
     #[test]
