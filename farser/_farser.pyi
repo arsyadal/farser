@@ -22,6 +22,11 @@ class CsvIterator:
     def __iter__(self) -> CsvIterator: ...
     def __next__(self) -> Any: ...
 
+class JsonIterator:
+    skipped: int
+    def __iter__(self) -> JsonIterator: ...
+    def __next__(self) -> Any: ...
+
 def scan(
     path: Any,
     pattern: str,
@@ -76,6 +81,15 @@ def scan_json(
     mmap: bool = ...,
     chunks: int = ...,
 ) -> Dict[str, Any]: ...
+def iter_scan_json(
+    path: Any,
+    filter_json: str,
+    *,
+    limit: Optional[int] = ...,
+    strict: bool = ...,
+    line_numbers: bool = ...,
+    mmap: bool = ...,
+) -> JsonIterator: ...
 def scan_csv(
     path: Any,
     filter_json: str,

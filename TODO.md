@@ -9,10 +9,10 @@ the repository as committed.
 
 | Area | Status |
 |---|---|
-| Rust core (`source`, `matcher`, `scan`, `agg`, `predicate`, `jsonl`, `csvfilter`) | 78 unit tests passing, no PyO3 dependency |
-| PyO3 bindings, exceptions, streaming iterator | working |
+| Rust core (`source`, `matcher`, `scan`, `agg`, `predicate`, `jsonl`, `csvfilter`) | 81 unit tests passing, no PyO3 dependency |
+| PyO3 bindings, exceptions, streaming iterators (lines, JSONL, CSV) | working |
 | Python layer, type stubs, `py.typed`, CLI | working |
-| Test suite | 136 pytest tests passing |
+| Test suite | 153 pytest tests passing |
 | `cargo fmt` / `cargo clippy -D warnings` | clean |
 | Docs: README, CHANGELOG, CONTRIBUTING | written |
 | CI workflow | green on Ubuntu/macOS/Windows × Python 3.9/3.13, plus MSRV |
@@ -292,9 +292,23 @@ Not started. In order:
     that already decoded have been handed over, so `ParseError` arrives on the
     `next()` that reaches the bad row instead of replacing the whole result.
     `tests/test_stream_csv.py` pins this.
-- `scan_json` still has no streaming form. The same shape would work — JSONL is
-  one record per line, so the wave scheme in `ScanIterator` applies directly
-  rather than the sequential producer CSV needs.
+- **Done:** `scan_json` now has a streaming form too, `iter_scan_json`, and
+  `farser json` uses it. As predicted, the wave scheme in `ScanIterator` applied
+  directly — JSONL is one record per line — so the per-chunk work was extracted
+  from `scan_json` into `jsonl::scan_chunk` and both paths share it. Numbers and
+  the honest caveat about the memory ceiling are in `CHANGELOG.md`. Two things
+  that were not obvious going in:
+  - The streaming memory ceiling scales with **core count**, not just batch size:
+    a wave is `threads() × 4 MiB` of input expanded into `serde_json` values.
+    Flat with respect to file size, which is the property that matters, but the
+    constant is a few hundred MiB when the filter keeps everything. If that ever
+    needs lowering, the knob is `STREAM_CHUNK_BYTES` or the wave width, and the
+    cost is parallelism.
+  - Under `strict`, a chunk is filtered in one pass, so its hits include lines
+    *after* the malformed one. Those have to be withheld while the ones before it
+    are delivered — the first version dropped the whole chunk, which meant a
+    strict scan of a file smaller than one chunk returned nothing at all however
+    much of it was valid. `tests/test_stream_json.py` pins both halves.
 - The `chunks=` argument is exposed on the raw `_farser` module for tests but
   is deliberately absent from the public Python API. Keep it that way.
 - Arrow / Polars zero-copy export is deferred to v1.1; see `CHANGELOG.md`.

@@ -8,6 +8,33 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`iter_scan_json()`** — the streaming counterpart to `scan_json()`. Chunks are
+  filtered in parallel and released in chunk order, so records arrive in file
+  order at the cost of one wave of buffering rather than the whole result set.
+  Pass `line_numbers=True` for `(line_no, record)` tuples. The iterator's
+  `.skipped` attribute counts malformed lines passed over so far and is final
+  once the iterator is exhausted — `RecordSet.skipped` can be complete on return
+  only because the whole file has already been read. `farser json` streams too.
+
+  Reading every record of a 0.13 GiB, 930 k-record JSONL, no filter:
+
+  | | peak RSS | first record | total |
+  |---|---|---|---|
+  | `scan_json` | 1438 MiB | 3.21 s | 3.21 s |
+  | `iter_scan_json` | 724 MiB | 0.070 s | 0.865 s |
+
+  The bound is on the working set, not on the file: doubling the input to
+  0.25 GiB and 1.86 M records moved the streaming peak to 830 MiB, a 15 % rise
+  that is roughly the extra resident mmap pages.
+
+  That constant is not small, though, and it is worth knowing why. A wave is
+  `threads() × 4 MiB` of input expanded into `serde_json` values, with a couple
+  of waves allowed in flight — so the ceiling scales with core count and with how
+  much the filter keeps, not with the file. Under a selective filter the two
+  calls are close: 22 k hits out of 1.86 M records cost 337 MiB collected against
+  280 MiB streamed. Streaming earns its keep in proportion to how much survives
+  the filter.
+
 - **`iter_scan_csv()`** — the streaming counterpart to `scan_csv()`, which
   materialises every hit. A background thread decodes and filters ahead of the
   consumer behind a bounded queue, so memory stays flat on a permissive filter

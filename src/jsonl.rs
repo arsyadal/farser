@@ -51,14 +51,92 @@ pub struct JsonStats {
     pub skipped: u64,
 }
 
-struct ChunkOut {
-    total_lines: u64,
-    skipped: u64,
-    hits: Vec<(u64, Value)>,
-    error: Option<Error>,
+/// What one chunk found.
+///
+/// Line numbers here are **chunk-local**. A chunk does not know how many lines
+/// preceded it, so the caller adds that base — see [`ChunkOut::error`] for why
+/// the error carries a local number too.
+pub struct ChunkOut {
+    /// Lines the chunk contained, matching or not. Feeds the caller's running
+    /// base so the next chunk's numbers come out absolute.
+    pub total_lines: u64,
+    pub skipped: u64,
+    pub hits: Vec<(u64, Value)>,
+    /// The first malformed line, under [`OnBadLine::Fail`]. Its line number is
+    /// chunk-local and must be rebased by the caller before it is reported.
+    pub error: Option<Error>,
+}
+
+/// Filters one newline-aligned chunk of JSON Lines.
+///
+/// Shared by [`scan_json`] and the streaming iterator so the two cannot disagree
+/// about blank lines, bad lines, or the `limit` short-cut. `data` must start on
+/// a line boundary; [`split_chunks`] guarantees that.
+pub fn scan_chunk(data: &[u8], filters: &PredicateSet, opts: JsonOptions) -> ChunkOut {
+    let mut hits = Vec::new();
+    let mut idx: u64 = 0;
+    let mut skipped = 0u64;
+    let mut error = None;
+
+    for line in lines(data) {
+        // Only the first `limit` matches overall can survive the merge, so a
+        // chunk that already holds that many need not parse anything further. It
+        // still walks the remaining lines, because the line count feeds the
+        // absolute numbering — but walking is a memchr sweep, while parsing JSON
+        // is not.
+        //
+        // Not applied under `Fail`, where the caller has asked for every line to
+        // be validated and skipping some would hide errors.
+        if opts.on_bad_line == OnBadLine::Skip && opts.limit.is_some_and(|l| hits.len() >= l) {
+            idx += 1;
+            continue;
+        }
+        let trimmed = trim_ascii(line);
+        if trimmed.is_empty() {
+            idx += 1;
+            continue;
+        }
+        match serde_json::from_slice::<Value>(trimmed) {
+            Ok(value) => {
+                if filters.is_empty() || filters.matches(&value) {
+                    hits.push((idx, value));
+                }
+            }
+            Err(e) => match opts.on_bad_line {
+                OnBadLine::Skip => skipped += 1,
+                OnBadLine::Fail => {
+                    if error.is_none() {
+                        error = Some(Error::parse(idx, e.to_string()));
+                    }
+                }
+            },
+        }
+        idx += 1;
+    }
+
+    ChunkOut {
+        total_lines: idx,
+        skipped,
+        hits,
+        error,
+    }
+}
+
+/// Rebases a chunk-local parse error onto absolute line numbers.
+///
+/// Both callers need this and getting it wrong is silent: the error message
+/// would name a line that exists but is not the offending one.
+pub fn rebase_error(err: Error, line_base: u64) -> Error {
+    match err {
+        Error::Parse { line, message } => Error::parse(line_base + line + 1, message),
+        other => other,
+    }
 }
 
 /// Filters a JSON Lines file, returning matching records in file order.
+///
+/// Every hit is materialised. Prefer the streaming iterator when the match count
+/// could be large or is simply unknown.
 pub fn scan_json(
     source: &Source,
     filters: &PredicateSet,
@@ -76,59 +154,7 @@ pub fn scan_json(
     // still finishes counting so the reported line number is truthful.
     let outs: Vec<ChunkOut> = ranges
         .par_iter()
-        .map(|range| {
-            let mut hits = Vec::new();
-            let mut idx: u64 = 0;
-            let mut skipped = 0u64;
-            let mut error = None;
-
-            for line in lines(&data[range.clone()]) {
-                // Only the first `limit` matches overall can survive the merge
-                // below, so a chunk that already holds that many need not parse
-                // anything further. It still walks the remaining lines, because
-                // the line count feeds the absolute numbering — but walking is
-                // a memchr sweep, while parsing JSON is not.
-                //
-                // Not applied under `Fail`, where the caller has asked for every
-                // line to be validated and skipping some would hide errors.
-                if opts.on_bad_line == OnBadLine::Skip
-                    && opts.limit.is_some_and(|l| hits.len() >= l)
-                {
-                    idx += 1;
-                    continue;
-                }
-                let trimmed = trim_ascii(line);
-                if trimmed.is_empty() {
-                    idx += 1;
-                    continue;
-                }
-                match serde_json::from_slice::<Value>(trimmed) {
-                    Ok(value) => {
-                        if filters.is_empty() || filters.matches(&value) {
-                            hits.push((idx, value));
-                        }
-                    }
-                    Err(e) => match opts.on_bad_line {
-                        OnBadLine::Skip => skipped += 1,
-                        OnBadLine::Fail => {
-                            if error.is_none() {
-                                // Chunk-local index; corrected to an absolute
-                                // line number during the merge below.
-                                error = Some(Error::parse(idx, e.to_string()));
-                            }
-                        }
-                    },
-                }
-                idx += 1;
-            }
-
-            ChunkOut {
-                total_lines: idx,
-                skipped,
-                hits,
-                error,
-            }
-        })
+        .map(|range| scan_chunk(&data[range.clone()], filters, opts))
         .collect();
 
     let mut out = Vec::new();
@@ -137,10 +163,7 @@ pub fn scan_json(
 
     for chunk in outs {
         if let Some(err) = chunk.error {
-            return Err(match err {
-                Error::Parse { line, message } => Error::parse(line_base + line + 1, message),
-                other => other,
-            });
+            return Err(rebase_error(err, line_base));
         }
         stats.skipped += chunk.skipped;
         for (local, value) in chunk.hits {
@@ -276,6 +299,56 @@ mod tests {
             Error::Parse { line, .. } => assert_eq!(line, 5),
             other => panic!("expected a parse error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn scan_chunk_numbers_lines_from_the_start_of_the_chunk() {
+        // The streaming iterator relies on this: a chunk cannot know how many
+        // lines preceded it, so it must count from zero and leave the rebasing
+        // to the caller. Numbers that were already absolute would be rebased
+        // twice.
+        let text = "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n";
+        let out = scan_chunk(
+            text.as_bytes(),
+            &preds(vec![("a", json!(3))]),
+            JsonOptions::default(),
+        );
+        assert_eq!(out.total_lines, 3);
+        assert_eq!(out.hits.len(), 1);
+        assert_eq!(out.hits[0].0, 2, "expected a chunk-local index, not line 3");
+        assert_eq!(out.skipped, 0);
+        assert!(out.error.is_none());
+    }
+
+    #[test]
+    fn scan_chunk_reports_the_first_bad_line_locally_under_fail() {
+        let out = scan_chunk(
+            "{\"a\":1}\nbroken\nalso broken\n".as_bytes(),
+            &PredicateSet::default(),
+            JsonOptions {
+                on_bad_line: OnBadLine::Fail,
+                ..Default::default()
+            },
+        );
+        match out.error {
+            Some(Error::Parse { line, .. }) => assert_eq!(line, 1),
+            other => panic!("expected a local parse error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rebase_error_makes_a_local_line_number_absolute() {
+        // 1-based on the way out: local index 1 in a chunk preceded by 40 lines
+        // is line 42.
+        match rebase_error(Error::parse(1, "boom"), 40) {
+            Error::Parse { line, .. } => assert_eq!(line, 42),
+            other => panic!("expected a parse error, got {other:?}"),
+        }
+        // Anything that is not a parse error passes through untouched.
+        assert!(matches!(
+            rebase_error(Error::predicate("nope"), 40),
+            Error::Predicate { .. }
+        ));
     }
 
     #[test]

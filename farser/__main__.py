@@ -117,22 +117,28 @@ def cmd_top(args: argparse.Namespace) -> int:
 
 
 def cmd_json(args: argparse.Namespace) -> int:
-    records = farser.scan_json(
+    # Streamed rather than collected, so the first records appear immediately and
+    # piping a large result set does not buffer it all first.
+    records = farser.iter_scan_json(
         args.path,
         _parse_where(args.where),
         limit=args.limit,
         strict=args.strict,
         mmap=not args.no_mmap,
     )
+    found = False
     for record in records:
+        found = True
         _emit_json(record)
+    # `.skipped` counts as the producer goes and is only final once the iterator
+    # is exhausted — which, having fallen out of the loop, it now is.
     if records.skipped and not args.quiet:
         print(
             f"farser: skipped {records.skipped} malformed line(s); "
             f"use --strict to fail instead",
             file=sys.stderr,
         )
-    return 0 if records else 1
+    return 0 if found else 1
 
 
 def cmd_csv(args: argparse.Namespace) -> int:

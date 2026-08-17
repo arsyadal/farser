@@ -31,7 +31,7 @@ use crate::scan::{self as core_scan, Hit, ScanOptions};
 use crate::source::{count_lines, Source};
 
 use convert::{object_to_py, parse_filter, value_to_py};
-use stream::{CsvIterator, ScanIterator};
+use stream::{CsvIterator, JsonIterator, ScanIterator};
 
 /// Opens a source and builds a line filter, the preamble shared by the raw
 /// scanning entry points.
@@ -229,6 +229,36 @@ fn scan_json(
 
 #[pyfunction]
 #[pyo3(signature = (
+    path, filter_json, *, limit=None, strict=false, line_numbers=false, mmap=true,
+))]
+fn iter_scan_json(
+    py: Python<'_>,
+    path: PathBuf,
+    filter_json: &str,
+    limit: Option<usize>,
+    strict: bool,
+    line_numbers: bool,
+    mmap: bool,
+) -> PyResult<JsonIterator> {
+    let entries = parse_filter(filter_json)?;
+    let opts = JsonOptions {
+        limit,
+        // Left at the default: the streaming chunk size is chosen by the
+        // iterator, which wants small chunks to start delivering quickly.
+        chunks: 0,
+        on_bad_line: if strict {
+            OnBadLine::Fail
+        } else {
+            OnBadLine::Skip
+        },
+    };
+    let iterator =
+        py.detach(|| JsonIterator::spawn(path, entries, opts, limit, line_numbers, mmap))?;
+    Ok(iterator)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
     path, filter_json, *, limit=None, has_header=true, delimiter=",",
     columns=None, mmap=true,
 ))]
@@ -365,6 +395,7 @@ fn _farser(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", crate::VERSION)?;
     m.add_class::<ScanIterator>()?;
     m.add_class::<CsvIterator>()?;
+    m.add_class::<JsonIterator>()?;
     errors::register(m)?;
 
     m.add_function(wrap_pyfunction!(scan, m)?)?;
@@ -372,6 +403,7 @@ fn _farser(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(count_by, m)?)?;
     m.add_function(wrap_pyfunction!(iter_scan, m)?)?;
     m.add_function(wrap_pyfunction!(scan_json, m)?)?;
+    m.add_function(wrap_pyfunction!(iter_scan_json, m)?)?;
     m.add_function(wrap_pyfunction!(scan_csv, m)?)?;
     m.add_function(wrap_pyfunction!(iter_scan_csv, m)?)?;
     m.add_function(wrap_pyfunction!(csv_headers, m)?)?;

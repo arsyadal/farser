@@ -41,6 +41,7 @@ from ._farser import (
     FarserError,
     FileError,
     FilterError,
+    JsonIterator,
     ParseError,
     PatternError,
     ScanIterator,
@@ -54,6 +55,7 @@ __all__ = [
     "count_by",
     "iter_scan",
     "scan_json",
+    "iter_scan_json",
     "scan_csv",
     "iter_scan_csv",
     "csv_headers",
@@ -64,6 +66,7 @@ __all__ = [
     "RecordSet",
     "ScanIterator",
     "CsvIterator",
+    "JsonIterator",
     "FarserError",
     "PatternError",
     "FilterError",
@@ -368,6 +371,56 @@ def scan_json(
         mmap=bool(mmap),
     )
     return RecordSet(raw["records"], raw["line_numbers"], raw["skipped"])
+
+
+def iter_scan_json(
+    path: StrPath,
+    where: Optional[Mapping[str, Any]] = None,
+    *,
+    limit: Optional[int] = None,
+    strict: bool = False,
+    line_numbers: bool = False,
+    mmap: bool = True,
+) -> JsonIterator:
+    """Streams matching JSON Lines records instead of collecting them.
+
+    :func:`scan_json` builds one dict per hit before returning any of them, which
+    a permissive filter over a large file turns into a memory problem. This
+    yields records as they are parsed, with a background thread reading ahead in
+    parallel and a bounded queue applying backpressure.
+
+    Records arrive in file order. Chunks are filtered concurrently and then
+    released in chunk order, so parallelism costs one wave of buffering rather
+    than the whole result set.
+
+    Args:
+        where: Filter mapping, exactly as :func:`scan_json`. ``None`` yields
+            every record.
+        limit: Stop after this many matching records.
+        strict: Raise :class:`ParseError` on the first malformed line instead of
+            skipping it.
+        line_numbers: Yield ``(line_no, record)`` tuples, 1-based.
+        mmap: See :func:`scan`.
+
+    Raises:
+        FilterError: ``where`` names an unknown operator. Raised here, not on the
+            first ``next()``.
+        ParseError: Under ``strict``, the first malformed line.
+
+    Returns:
+        An iterator of records, or of ``(line_no, record)`` tuples. Its
+        ``.skipped`` attribute counts malformed lines passed over so far, and is
+        final once the iterator is exhausted — unlike ``RecordSet.skipped``,
+        which is complete on return because the whole file has been read.
+    """
+    return _farser.iter_scan_json(
+        _check_path(path),
+        _encode_filter(where),
+        limit=_check_limit(limit),
+        strict=bool(strict),
+        line_numbers=bool(line_numbers),
+        mmap=bool(mmap),
+    )
 
 
 def scan_csv(

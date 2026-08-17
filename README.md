@@ -180,6 +180,7 @@ python bench/benchmark.py bench/data/small.log --runs 5 --markdown
 | `count_by(path, pattern, group=1, **kw)` | `dict[str, int]` |
 | `iter_scan(path, pattern, **kw)` | lazy iterator |
 | `scan_json(path, where=None, **kw)` | `RecordSet` |
+| `iter_scan_json(path, where=None, **kw)` | lazy iterator |
 | `scan_csv(path, where=None, **kw)` | `RecordSet` |
 | `iter_scan_csv(path, where=None, **kw)` | lazy iterator |
 | `csv_headers(path, delimiter=",")` | `list[str]` |
@@ -229,9 +230,13 @@ than the match itself.
   legally contain a newline, so splitting on byte offsets would produce wrong
   records rather than merely slow ones. Predicate evaluation is still parallel,
   but expect CSV throughput to trail raw line scanning.
-- **`scan()` and `scan_csv()` materialise every match.** Use `limit`, or the
-  streaming form — `iter_scan()` and `iter_scan_csv()` — for open-ended queries
-  against very large files. `scan_json()` has no streaming form yet.
+- **The batch calls materialise every match.** Use `limit`, or the streaming
+  form — `iter_scan()`, `iter_scan_json()`, `iter_scan_csv()` — for open-ended
+  queries against very large files.
+- **A streaming call cannot retract what it has already yielded.** `scan_json`
+  and `scan_csv` raise on a malformed record and the caller gets nothing; the
+  iterators have already handed over everything valid that preceded it, so the
+  `ParseError` arrives mid-iteration instead.
 - **`set_threads()` must be called before the first scan.** The pool is built
   once and is immutable afterwards.
 
