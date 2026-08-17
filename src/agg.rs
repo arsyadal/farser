@@ -49,29 +49,43 @@ pub fn count_by(
         )));
     }
 
+    // An inverted filter accepts exactly the lines the pattern does not match,
+    // and a line that does not match has no capture to contribute. The
+    // histogram is empty by construction, so there is nothing to scan for.
+    if filter.is_inverted() {
+        return Ok(HashMap::new());
+    }
+
     let data = source.as_bytes();
     let ranges = split_chunks(data, chunks);
 
     // Each chunk builds a private map, then the maps are merged. No locking on
     // the hot path.
+    //
+    // The keys borrow straight out of the mapped file. Keying on `String`
+    // instead meant an allocation and a UTF-8 pass for every matching line
+    // rather than every distinct value; decoding is deferred to the end, where
+    // it happens once per key.
     let merged = ranges
         .par_iter()
         .map(|r| {
-            let filter = filter.per_worker();
             // The capture regex needs its own cache for the same reason the
-            // filter does; `captures` is called once per matching line.
+            // filter does; it runs once per line.
             let re = re.clone();
-            let mut local: HashMap<String, usize> = HashMap::new();
+            // Reused across the whole chunk. `captures()` allocates a fresh
+            // slot vector per call, which on a matching line is the single
+            // largest cost in this loop.
+            let mut locs = re.capture_locations();
+            let mut local: HashMap<&[u8], usize> = HashMap::new();
             for line in lines(&data[r.clone()]) {
-                if !filter.accepts(line) {
+                // No separate `filter.accepts` pass: the filter's matcher *is*
+                // this regex, and `captures_read` already reports whether the
+                // line matched. Testing first meant scanning every line twice.
+                if re.captures_read(&mut locs, line).is_none() {
                     continue;
                 }
-                if let Some(caps) = re.captures(line) {
-                    if let Some(m) = caps.get(group) {
-                        *local
-                            .entry(String::from_utf8_lossy(m.as_bytes()).into_owned())
-                            .or_insert(0) += 1;
-                    }
+                if let Some((start, end)) = locs.get(group) {
+                    *local.entry(&line[start..end]).or_insert(0) += 1;
                 }
             }
             local
@@ -87,7 +101,17 @@ pub fn count_by(
             a
         });
 
-    Ok(merged)
+    // `from_utf8_lossy` is not injective — two distinct byte keys holding
+    // different invalid sequences both decode to U+FFFD — so the counts have to
+    // be summed here rather than inserted. That collapsing is the same
+    // behaviour as before; only the point at which it happens has moved.
+    let mut out: HashMap<String, usize> = HashMap::with_capacity(merged.len());
+    for (k, v) in merged {
+        *out.entry(String::from_utf8_lossy(k).into_owned())
+            .or_insert(0) += v;
+    }
+
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -153,6 +177,43 @@ mod tests {
             assert_eq!(counts["200"], 450, "chunks={chunks}");
             assert_eq!(counts["500"], 450, "chunks={chunks}");
         }
+    }
+
+    #[test]
+    fn count_by_collapses_keys_that_decode_to_the_same_text() {
+        // The map is keyed on raw bytes and decoded only at the end, so two
+        // distinct invalid sequences reach the decode separately — and both
+        // become the same run of replacement characters. They have to be summed
+        // there, not inserted, or the deferral would turn one key into two.
+        let mut bytes = Vec::new();
+        for _ in 0..200 {
+            bytes.extend_from_slice(b"k=\xff\xfe\n");
+            bytes.extend_from_slice(b"k=\xff\xfd\n");
+        }
+        let source = Source::from_vec(bytes);
+
+        for chunks in [1, 2, 16] {
+            let counts = count_by(&source, &filter(r"(?-u)k=(..)"), 1, chunks).unwrap();
+            assert_eq!(counts.len(), 1, "chunks={chunks}");
+            assert_eq!(counts.values().sum::<usize>(), 400, "chunks={chunks}");
+        }
+    }
+
+    #[test]
+    fn count_by_with_an_inverted_filter_is_empty() {
+        // The lines the filter accepts are the ones the pattern did not match,
+        // so none of them has a capture. The early return has to agree with
+        // what the loop would have produced: nothing.
+        let f = LineFilter::new(
+            r"status=(\d+)",
+            MatchOptions {
+                invert: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let counts = count_by(&src("status=200\nno status here\n"), &f, 1, 0).unwrap();
+        assert!(counts.is_empty());
     }
 
     #[test]

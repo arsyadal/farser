@@ -159,6 +159,11 @@ impl LineFilter {
     pub fn matcher(&self) -> &Matcher {
         &self.matcher
     }
+
+    /// Whether the filter returns the lines that do *not* match.
+    pub fn is_inverted(&self) -> bool {
+        self.invert
+    }
 }
 
 #[cfg(test)]
